@@ -757,7 +757,7 @@ unsafe fn find_bytes_tolerance_internal(
 
 /// 统一的查找接口
 #[no_mangle]
-pub extern "C" fn FindBytes(
+pub unsafe extern "C" fn FindBytes(
     n1: *const u8,
     len1: usize,
     tup1: Tuple,
@@ -778,7 +778,7 @@ pub extern "C" fn FindBytes(
 
 /// 带容差的查找接口
 #[no_mangle]
-pub extern "C" fn FindBytesWithTolerance(
+pub unsafe extern "C" fn FindBytesWithTolerance(
     n1: *const u8,
     len1: usize,
     tup1: Tuple,
@@ -800,7 +800,7 @@ pub extern "C" fn FindBytesWithTolerance(
 
 /// 区域查找接口
 #[no_mangle]
-pub extern "C" fn FindBytesInRegion(
+pub unsafe extern "C" fn FindBytesInRegion(
     n1: *const u8,
     len1: usize,
     tup1: Tuple,
@@ -822,7 +822,7 @@ pub extern "C" fn FindBytesInRegion(
 
 /// 查找所有匹配
 #[no_mangle]
-pub extern "C" fn FindAllBytesInRegion(
+pub unsafe extern "C" fn FindAllBytesInRegion(
     n1: *const u8,
     len1: usize,
     tup1: Tuple,
@@ -1031,7 +1031,7 @@ where
                     let mut should_add = true;
 
                     if config.min_distance > 0 {
-                        let mut results_guard = results.lock().unwrap();
+                        let mut results_guard = results.lock().unwrap_or_else(|e| e.into_inner());
 
                         for existing in results_guard.iter() {
                             let dx = ((existing.x as i32) - (i as i32)).abs();
@@ -1048,7 +1048,7 @@ where
                             found_count.fetch_add(1, Ordering::Relaxed);
                         }
                     } else {
-                        results.lock().unwrap().push(Tuple { x: i, y: j });
+                        results.lock().unwrap_or_else(|e| e.into_inner()).push(Tuple { x: i, y: j });
                         found_count.fetch_add(1, Ordering::Relaxed);
                     }
                 }
@@ -1056,7 +1056,7 @@ where
         }
     });
 
-    let mut final_results = results.into_inner().unwrap();
+    let mut final_results = results.into_inner().unwrap_or_else(|e| e.into_inner());
     let count = final_results.len() as i32;
     let capacity = final_results.capacity() as i32;
     let points = final_results.as_mut_ptr();
@@ -1072,7 +1072,7 @@ where
 
 /// 释放结果内存
 #[no_mangle]
-pub extern "C" fn FreeMultipleResults(results: MultipleResults) {
+pub unsafe extern "C" fn FreeMultipleResults(results: MultipleResults) {
     if !results.points.is_null() && results.capacity > 0 {
         unsafe {
             Vec::from_raw_parts(
@@ -1094,7 +1094,7 @@ pub extern "C" fn rgba_new(r: u8, g: u8, b: u8, a: u8) -> Rgba {
 
 /// 颜色比较（统一接口）
 #[no_mangle]
-pub extern "C" fn color_equal(
+pub unsafe extern "C" fn color_equal(
     color_a: *const Rgba,
     color_b: *const Rgba,
     error_range: u8,
@@ -1116,7 +1116,7 @@ pub extern "C" fn color_equal(
 
 /// RGB颜色比较（统一接口）
 #[no_mangle]
-pub extern "C" fn color_equal_rgb(
+pub unsafe extern "C" fn color_equal_rgb(
     color_a: *const Rgba,
     color_b: *const Rgba,
     error_r: u8,
