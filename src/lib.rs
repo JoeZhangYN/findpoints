@@ -1,11 +1,9 @@
 // src/lib.rs
-extern crate libc;
-
 use rayon::prelude::*;
 use std::arch::x86_64::*;
 use std::os::raw::c_double;
 use std::sync::atomic::{AtomicI32, Ordering};
-use std::sync::Mutex;
+use std::sync::{LazyLock, Mutex};
 use thiserror::Error;
 
 // ========== CPU 特性检测 ==========
@@ -20,19 +18,17 @@ impl CpuFeatures {
         #[cfg(target_arch = "x86_64")]
         {
             if is_x86_feature_detected!("avx512f") && is_x86_feature_detected!("avx512bw") {
-                return CpuFeatures { has_avx512: true, has_avx2: true };
+                return Self { has_avx512: true, has_avx2: true };
             }
             if is_x86_feature_detected!("avx2") {
-                return CpuFeatures { has_avx512: false, has_avx2: true };
+                return Self { has_avx512: false, has_avx2: true };
             }
         }
-        CpuFeatures { has_avx512: false, has_avx2: false }
+        Self { has_avx512: false, has_avx2: false }
     }
 }
 
-lazy_static::lazy_static! {
-    static ref CPU_FEATURES: CpuFeatures = CpuFeatures::detect();
-}
+static CPU_FEATURES: LazyLock<CpuFeatures> = LazyLock::new(CpuFeatures::detect);
 
 // ========== FFI 数据类型 ==========
 
@@ -183,6 +179,8 @@ impl<'a> ImagePair<'a> {
     }
 }
 
+/// 在主图像上按区域与尺寸约束计算扫描范围。
+/// 返回 (start_x, end_x, start_y, end_y)，其中 end_* 为最后一个可能的起点坐标（含）。
 fn resolve_scan_range(
     par_x: u32,
     par_y: u32,
@@ -206,6 +204,25 @@ fn resolve_scan_range(
     }
 }
 
+// ========== 公共 helpers ==========
+
+#[inline(always)]
+fn first_pixel_fast_check(par_r: u8, par_g: u8, par_b: u8, params: &MatchParams) -> bool {
+    if par_r == params.ignore_r && par_g == params.ignore_g && par_b == params.ignore_b {
+        return false;
+    }
+    par_r == params.first_pixel_r && par_g == params.first_pixel_g && par_b == params.first_pixel_b
+}
+
+#[inline(always)]
+fn finalize_match(matched_pixels: usize, total_checked_pixels: usize, params: &MatchParams) -> bool {
+    if total_checked_pixels == 0 {
+        return false;
+    }
+    let final_match_rate = matched_pixels as f64 / total_checked_pixels as f64;
+    final_match_rate >= (params.min_match_pixels as f64 / params.total_pixels as f64)
+}
+
 // ========== AVX512 详细匹配 ==========
 
 #[target_feature(enable = "avx512f", enable = "avx512bw")]
@@ -225,11 +242,7 @@ unsafe fn perform_detailed_match_avx512(
     let par_r = *numbers1.get_unchecked(start_par_index);
     let par_g = *numbers1.get_unchecked(start_par_index + 1);
     let par_b = *numbers1.get_unchecked(start_par_index + 2);
-
-    if par_r == params.ignore_r && par_g == params.ignore_g && par_b == params.ignore_b {
-        return false;
-    }
-    if par_r != params.first_pixel_r || par_g != params.first_pixel_g || par_b != params.first_pixel_b {
+    if !first_pixel_fast_check(par_r, par_g, par_b, params) {
         return false;
     }
 
@@ -341,11 +354,7 @@ unsafe fn perform_detailed_match_avx512(
         }
     }
 
-    if total_checked_pixels > 0 {
-        let final_match_rate = matched_pixels as f64 / total_checked_pixels as f64;
-        return final_match_rate >= (params.min_match_pixels as f64 / params.total_pixels as f64);
-    }
-    false
+    finalize_match(matched_pixels, total_checked_pixels, params)
 }
 
 // ========== AVX2 详细匹配 ==========
@@ -367,11 +376,7 @@ unsafe fn perform_detailed_match_avx2(
     let par_r = *numbers1.get_unchecked(start_par_index);
     let par_g = *numbers1.get_unchecked(start_par_index + 1);
     let par_b = *numbers1.get_unchecked(start_par_index + 2);
-
-    if par_r == params.ignore_r && par_g == params.ignore_g && par_b == params.ignore_b {
-        return false;
-    }
-    if par_r != params.first_pixel_r || par_g != params.first_pixel_g || par_b != params.first_pixel_b {
+    if !first_pixel_fast_check(par_r, par_g, par_b, params) {
         return false;
     }
 
@@ -472,11 +477,7 @@ unsafe fn perform_detailed_match_avx2(
         }
     }
 
-    if total_checked_pixels > 0 {
-        let final_match_rate = matched_pixels as f64 / total_checked_pixels as f64;
-        return final_match_rate >= (params.min_match_pixels as f64 / params.total_pixels as f64);
-    }
-    false
+    finalize_match(matched_pixels, total_checked_pixels, params)
 }
 
 // ========== 标量详细匹配 ==========
@@ -499,11 +500,7 @@ unsafe fn perform_detailed_match_standard(
     let par_r = *numbers1.get_unchecked(start_par_index);
     let par_g = *numbers1.get_unchecked(start_par_index + 1);
     let par_b = *numbers1.get_unchecked(start_par_index + 2);
-
-    if par_r == params.ignore_r && par_g == params.ignore_g && par_b == params.ignore_b {
-        return false;
-    }
-    if par_r != params.first_pixel_r || par_g != params.first_pixel_g || par_b != params.first_pixel_b {
+    if !first_pixel_fast_check(par_r, par_g, par_b, params) {
         return false;
     }
 
@@ -542,11 +539,26 @@ unsafe fn perform_detailed_match_standard(
         }
     }
 
-    if total_checked_pixels > 0 {
-        let final_match_rate = matched_pixels as f64 / total_checked_pixels as f64;
-        return final_match_rate >= (params.min_match_pixels as f64 / params.total_pixels as f64);
+    finalize_match(matched_pixels, total_checked_pixels, params)
+}
+
+/// 按运行时 CPU 能力分派最合适的详细匹配实现。
+///
+/// # Safety
+/// 见 `perform_detailed_match_standard`。
+unsafe fn dispatch_detailed_match(
+    imgs: &ImagePair,
+    i: u32,
+    j: u32,
+    params: &MatchParams,
+) -> bool {
+    if CPU_FEATURES.has_avx512 {
+        perform_detailed_match_avx512(imgs, i, j, params)
+    } else if CPU_FEATURES.has_avx2 {
+        perform_detailed_match_avx2(imgs, i, j, params)
+    } else {
+        perform_detailed_match_standard(imgs, i, j, params)
     }
-    false
 }
 
 // ========== 容差路径 ==========
@@ -579,6 +591,12 @@ unsafe fn perform_detailed_match_tolerance(
     j: u32,
     params: &ToleranceParams,
 ) -> bool {
+    let ignore_r = params.ignore_r;
+    let ignore_g = params.ignore_g;
+    let ignore_b = params.ignore_b;
+    let tolerance = params.tolerance;
+    let first_pixel_rgb = params.first_pixel_rgb;
+    let min_match_pixels = params.min_match_pixels;
     let par_x = imgs.tup1.x;
     let sub_x = imgs.tup2.x;
     let sub_y = imgs.tup2.y;
@@ -590,13 +608,13 @@ unsafe fn perform_detailed_match_tolerance(
     let par_g = *numbers1.get_unchecked(start_par_index + 1);
     let par_b = *numbers1.get_unchecked(start_par_index + 2);
 
-    if par_r == params.ignore_r && par_g == params.ignore_g && par_b == params.ignore_b {
+    if par_r == ignore_r && par_g == ignore_g && par_b == ignore_b {
         return false;
     }
     if !color_match_with_tolerance(
         par_r, par_g, par_b,
-        params.first_pixel_rgb.0, params.first_pixel_rgb.1, params.first_pixel_rgb.2,
-        params.tolerance,
+        first_pixel_rgb.0, first_pixel_rgb.1, first_pixel_rgb.2,
+        tolerance,
     ) {
         return false;
     }
@@ -620,17 +638,17 @@ unsafe fn perform_detailed_match_tolerance(
             let par_g = *numbers1.get_unchecked(par_index + 1);
             let par_b = *numbers1.get_unchecked(par_index + 2);
 
-            if par_r == params.ignore_r && par_g == params.ignore_g && par_b == params.ignore_b {
+            if par_r == ignore_r && par_g == ignore_g && par_b == ignore_b {
                 continue;
             }
             total_pixels += 1;
-            if color_match_with_tolerance(par_r, par_g, par_b, sub_r, sub_g, sub_b, params.tolerance) {
+            if color_match_with_tolerance(par_r, par_g, par_b, sub_r, sub_g, sub_b, tolerance) {
                 matched_pixels += 1;
             }
         }
     }
 
-    total_pixels > 0 && matched_pixels as f64 >= params.min_match_pixels
+    total_pixels > 0 && matched_pixels as f64 >= min_match_pixels
 }
 
 // ========== 核心查找逻辑 ==========
@@ -684,14 +702,7 @@ unsafe fn find_bytes_core(imgs: &ImagePair, opts: &FindBytesOptions) -> Tuple {
 
     let result = (start_x..=end_x).into_par_iter().find_map_any(|i| {
         for j in start_y..=end_y {
-            let matched = if CPU_FEATURES.has_avx512 {
-                perform_detailed_match_avx512(imgs, i, j, &match_params)
-            } else if CPU_FEATURES.has_avx2 {
-                perform_detailed_match_avx2(imgs, i, j, &match_params)
-            } else {
-                perform_detailed_match_standard(imgs, i, j, &match_params)
-            };
-            if matched {
+            if dispatch_detailed_match(imgs, i, j, &match_params) {
                 return Some(Tuple { x: i, y: j });
             }
         }
@@ -746,14 +757,7 @@ unsafe fn find_all_bytes_core(
                     return;
                 }
 
-                let matched = if CPU_FEATURES.has_avx512 {
-                    perform_detailed_match_avx512(imgs, i, j, &match_params)
-                } else if CPU_FEATURES.has_avx2 {
-                    perform_detailed_match_avx2(imgs, i, j, &match_params)
-                } else {
-                    perform_detailed_match_standard(imgs, i, j, &match_params)
-                };
-                if !matched {
+                if !dispatch_detailed_match(imgs, i, j, &match_params) {
                     continue;
                 }
 
@@ -798,6 +802,8 @@ fn empty_multiple_results() -> MultipleResults {
 
 // ========== FFI 外部接口 ==========
 
+/// 统一的查找接口
+///
 /// # Safety
 /// 调用方必须保证 n1/n2 指向至少 len1/len2 字节的只读内存。
 #[no_mangle]
@@ -824,6 +830,8 @@ pub unsafe extern "C" fn FindBytes(
     find_bytes_core(&imgs, &opts)
 }
 
+/// 带容差的查找接口
+///
 /// # Safety
 /// 见 `FindBytes`。
 #[no_mangle]
@@ -851,6 +859,8 @@ pub unsafe extern "C" fn FindBytesWithTolerance(
     find_bytes_core(&imgs, &opts)
 }
 
+/// 区域查找接口
+///
 /// # Safety
 /// 见 `FindBytes`。
 #[no_mangle]
@@ -878,6 +888,8 @@ pub unsafe extern "C" fn FindBytesInRegion(
     find_bytes_core(&imgs, &opts)
 }
 
+/// 查找所有匹配
+///
 /// # Safety
 /// 见 `FindBytes`。返回的 `MultipleResults.points` 必须通过 `FreeMultipleResults` 释放。
 #[no_mangle]
@@ -906,6 +918,8 @@ pub unsafe extern "C" fn FindAllBytesInRegion(
     find_all_bytes_core(&imgs, region, &opts, config)
 }
 
+/// 释放 `FindAllBytesInRegion` 返回的内存。
+///
 /// # Safety
 /// `results` 必须来自本库的 `FindAllBytesInRegion`，且未被释放过。
 #[no_mangle]
@@ -921,11 +935,14 @@ pub unsafe extern "C" fn FreeMultipleResults(results: MultipleResults) {
 
 // ========== 颜色比较 ==========
 
+/// 创建 RGBA 颜色
 #[no_mangle]
 pub extern "C" fn rgba_new(r: u8, g: u8, b: u8, a: u8) -> Rgba {
     Rgba { r, g, b, a }
 }
 
+/// 颜色比较（RGBA 全部通道）
+///
 /// # Safety
 /// 调用方必须保证 `color_a` / `color_b` 指向有效的 `Rgba`。
 #[no_mangle]
@@ -937,15 +954,15 @@ pub unsafe extern "C" fn color_equal(
     if color_a.is_null() || color_b.is_null() {
         return false;
     }
-    if CPU_FEATURES.has_avx512 {
-        color_equal_avx512(color_a, color_b, error_range as i32)
-    } else if CPU_FEATURES.has_avx2 {
-        color_equal_avx2(color_a, color_b, error_range as i32)
+    if CPU_FEATURES.has_avx2 || CPU_FEATURES.has_avx512 {
+        color_equal_simd(color_a, color_b, error_range as i32)
     } else {
-        color_equal_standard(color_a, color_b, error_range as i32)
+        color_equal_standard(&*color_a, &*color_b, error_range as i32)
     }
 }
 
+/// RGB 颜色比较（忽略 alpha）
+///
 /// # Safety
 /// 调用方必须保证 `color_a` / `color_b` 指向有效的 `Rgba`。
 #[no_mangle]
@@ -959,84 +976,69 @@ pub unsafe extern "C" fn color_equal_rgb(
     if color_a.is_null() || color_b.is_null() {
         return false;
     }
-    if CPU_FEATURES.has_avx512 {
-        color_equal_rgb_avx512(color_a, color_b, error_r as i32, error_g as i32, error_b as i32)
-    } else if CPU_FEATURES.has_avx2 {
-        color_equal_rgb_avx2(color_a, color_b, error_r as i32, error_g as i32, error_b as i32)
+    if CPU_FEATURES.has_avx2 || CPU_FEATURES.has_avx512 {
+        color_equal_rgb_simd(color_a, color_b, error_r as i32, error_g as i32, error_b as i32)
     } else {
-        color_equal_rgb_standard(color_a, color_b, error_r as i32, error_g as i32, error_b as i32)
+        color_equal_rgb_standard(
+            &*color_a, &*color_b,
+            error_r as i32, error_g as i32, error_b as i32,
+        )
     }
 }
 
-#[target_feature(enable = "avx512f")]
-unsafe fn color_equal_avx512(a: *const Rgba, b: *const Rgba, error: i32) -> bool {
+#[target_feature(enable = "sse4.1", enable = "ssse3")]
+unsafe fn color_equal_simd(a: *const Rgba, b: *const Rgba, error: i32) -> bool {
     let a_vals = _mm_set_epi32((*a).a as i32, (*a).r as i32, (*a).g as i32, (*a).b as i32);
     let b_vals = _mm_set_epi32((*b).a as i32, (*b).r as i32, (*b).g as i32, (*b).b as i32);
     let error_vals = _mm_set1_epi32(error);
+
     let diff = _mm_sub_epi32(a_vals, b_vals);
     let abs_diff = _mm_abs_epi32(diff);
     let cmp = _mm_cmpgt_epi32(abs_diff, error_vals);
+
     _mm_testz_si128(cmp, cmp) != 0
 }
 
-#[target_feature(enable = "avx2")]
-unsafe fn color_equal_avx2(a: *const Rgba, b: *const Rgba, error: i32) -> bool {
-    let a_vals = _mm_set_epi32((*a).a as i32, (*a).r as i32, (*a).g as i32, (*a).b as i32);
-    let b_vals = _mm_set_epi32((*b).a as i32, (*b).r as i32, (*b).g as i32, (*b).b as i32);
-    let error_vals = _mm_set1_epi32(error);
+#[target_feature(enable = "sse4.1", enable = "ssse3")]
+unsafe fn color_equal_rgb_simd(
+    a: *const Rgba,
+    b: *const Rgba,
+    error_r: i32,
+    error_g: i32,
+    error_b: i32,
+) -> bool {
+    let a_vals = _mm_set_epi32(0, (*a).r as i32, (*a).g as i32, (*a).b as i32);
+    let b_vals = _mm_set_epi32(0, (*b).r as i32, (*b).g as i32, (*b).b as i32);
+    let error_vals = _mm_set_epi32(0, error_r, error_g, error_b);
+
     let diff = _mm_sub_epi32(a_vals, b_vals);
     let abs_diff = _mm_abs_epi32(diff);
     let cmp = _mm_cmpgt_epi32(abs_diff, error_vals);
+
     _mm_testz_si128(cmp, cmp) != 0
 }
 
-unsafe fn color_equal_standard(a: *const Rgba, b: *const Rgba, error: i32) -> bool {
-    let a = &*a;
-    let b = &*b;
+fn color_equal_standard(a: &Rgba, b: &Rgba, error: i32) -> bool {
     (a.r as i32 - b.r as i32).abs() <= error
         && (a.g as i32 - b.g as i32).abs() <= error
         && (a.b as i32 - b.b as i32).abs() <= error
         && (a.a as i32 - b.a as i32).abs() <= error
 }
 
-#[target_feature(enable = "avx512f")]
-unsafe fn color_equal_rgb_avx512(
-    a: *const Rgba, b: *const Rgba,
-    error_r: i32, error_g: i32, error_b: i32,
+fn color_equal_rgb_standard(
+    a: &Rgba,
+    b: &Rgba,
+    error_r: i32,
+    error_g: i32,
+    error_b: i32,
 ) -> bool {
-    let a_vals = _mm_set_epi32(0, (*a).r as i32, (*a).g as i32, (*a).b as i32);
-    let b_vals = _mm_set_epi32(0, (*b).r as i32, (*b).g as i32, (*b).b as i32);
-    let error_vals = _mm_set_epi32(0, error_r, error_g, error_b);
-    let diff = _mm_sub_epi32(a_vals, b_vals);
-    let abs_diff = _mm_abs_epi32(diff);
-    let cmp = _mm_cmpgt_epi32(abs_diff, error_vals);
-    _mm_testz_si128(cmp, cmp) != 0
-}
-
-#[target_feature(enable = "avx2")]
-unsafe fn color_equal_rgb_avx2(
-    a: *const Rgba, b: *const Rgba,
-    error_r: i32, error_g: i32, error_b: i32,
-) -> bool {
-    let a_vals = _mm_set_epi32(0, (*a).r as i32, (*a).g as i32, (*a).b as i32);
-    let b_vals = _mm_set_epi32(0, (*b).r as i32, (*b).g as i32, (*b).b as i32);
-    let error_vals = _mm_set_epi32(0, error_r, error_g, error_b);
-    let diff = _mm_sub_epi32(a_vals, b_vals);
-    let abs_diff = _mm_abs_epi32(diff);
-    let cmp = _mm_cmpgt_epi32(abs_diff, error_vals);
-    _mm_testz_si128(cmp, cmp) != 0
-}
-
-unsafe fn color_equal_rgb_standard(
-    a: *const Rgba, b: *const Rgba,
-    error_r: i32, error_g: i32, error_b: i32,
-) -> bool {
-    let a = &*a;
-    let b = &*b;
     (a.r as i32 - b.r as i32).abs() <= error_r
         && (a.g as i32 - b.g as i32).abs() <= error_g
         && (a.b as i32 - b.b as i32).abs() <= error_b
 }
+
+// ========== 测试 ==========
+
 
 #[cfg(test)]
 mod tests {

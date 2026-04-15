@@ -3,30 +3,21 @@ name = "findpoints"
 version = "0.1.1"
 edition = "2021"
 
-# See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
 # RUSTFLAGS="-C target-feature=+avx2" cargo build --release
 # cargo rustc --release -- -C target-cpu=native -C target-feature=+avx2,+avx512f,+avx512bw
-# 理论上target-cpu=native会自动根据支持指令集启用
-# avx512f - AVX512 Foundation (基础指令集)
+# avx512f - AVX512 Foundation
 # avx512bw - AVX512 Byte and Word Instructions
-# avx512cd - AVX512 Conflict Detection Instructions
-# avx512dq - AVX512 Doubleword and Quadword Instructions
-# avx512vl - AVX512 Vector Length Extensions
 
-# set RUSTFLAGS=-C target-feature=+avx2
-# cargo build --release
 [dependencies]
-libc = "0.2"
 rayon = "1.10"
-lazy_static = "1.5"
 thiserror = "1"
 
 [dev-dependencies]
 proptest = "1"
 
 [lib]
-name = "findpoints" #生成dll的文件名
-crate-type = ["dylib"]
+name = "findpoints"
+crate-type = ["dylib", "rlib"]
 
 [profile.release]
 opt-level = 3
