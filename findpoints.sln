@@ -1,0 +1,29 @@
+Microsoft Visual Studio Solution File, Format Version 12.00
+# Visual Studio Version 17
+VisualStudioVersion = 17.5.2.0
+MinimumVisualStudioVersion = 10.0.40219.1
+Project("{2150E333-8FDC-42A3-9474-1A3956D46DE8}") = "csharp", "csharp", "{B41BF331-FCCB-2ADF-CDB6-767964B34647}"
+EndProject
+Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "FindPoints", "csharp\FindPoints\FindPoints.csproj", "{5B305E76-51E2-D506-F730-8BFAF0DF15C6}"
+EndProject
+Global
+	GlobalSection(SolutionConfigurationPlatforms) = preSolution
+		Debug|Any CPU = Debug|Any CPU
+		Release|Any CPU = Release|Any CPU
+	EndGlobalSection
+	GlobalSection(ProjectConfigurationPlatforms) = postSolution
+		{5B305E76-51E2-D506-F730-8BFAF0DF15C6}.Debug|Any CPU.ActiveCfg = Debug|Any CPU
+		{5B305E76-51E2-D506-F730-8BFAF0DF15C6}.Debug|Any CPU.Build.0 = Debug|Any CPU
+		{5B305E76-51E2-D506-F730-8BFAF0DF15C6}.Release|Any CPU.ActiveCfg = Release|Any CPU
+		{5B305E76-51E2-D506-F730-8BFAF0DF15C6}.Release|Any CPU.Build.0 = Release|Any CPU
+	EndGlobalSection
+	GlobalSection(SolutionProperties) = preSolution
+		HideSolutionNode = FALSE
+	EndGlobalSection
+	GlobalSection(NestedProjects) = preSolution
+		{5B305E76-51E2-D506-F730-8BFAF0DF15C6} = {B41BF331-FCCB-2ADF-CDB6-767964B34647}
+	EndGlobalSection
+	GlobalSection(ExtensibilityGlobals) = postSolution
+		SolutionGuid = {099C6CFF-3AAD-44C1-AE20-4DC4E67432B4}
+	EndGlobalSection
+EndGlobal

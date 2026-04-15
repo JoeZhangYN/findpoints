@@ -1,1 +1,6 @@
 /target
+
+# .NET
+**/bin/
+**/obj/
+*.user
