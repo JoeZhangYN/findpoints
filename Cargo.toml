@@ -16,9 +16,13 @@ edition = "2021"
 # set RUSTFLAGS=-C target-feature=+avx2
 # cargo build --release
 [dependencies]
-libc = "*"
-rayon = "*"
-lazy_static = "*"
+libc = "0.2"
+rayon = "1.10"
+lazy_static = "1.5"
+thiserror = "1"
+
+[dev-dependencies]
+proptest = "1"
 
 [lib]
 name = "findpoints" #生成dll的文件名
