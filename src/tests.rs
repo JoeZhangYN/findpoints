@@ -1,0 +1,490 @@
+use crate::*;
+
+fn make_image(w: u32, h: u32, color: (u8, u8, u8, u8)) -> Vec<u8> {
+    let mut v = Vec::with_capacity((w * h * 4) as usize);
+    for _ in 0..(w * h) {
+        v.push(color.0);
+        v.push(color.1);
+        v.push(color.2);
+        v.push(color.3);
+    }
+    v
+}
+
+fn embed_image(
+    par_w: u32, par_h: u32, bg: (u8, u8, u8, u8),
+    sub: &[u8], sub_w: u32, sub_h: u32, ox: u32, oy: u32,
+) -> Vec<u8> {
+    let par = make_image(par_w, par_h, bg);
+    embed_image_into(par, par_w, sub, sub_w, sub_h, ox, oy)
+}
+
+fn embed_image_into(
+    mut par: Vec<u8>, par_w: u32,
+    sub: &[u8], sub_w: u32, sub_h: u32, ox: u32, oy: u32,
+) -> Vec<u8> {
+    for sy in 0..sub_h {
+        for sx in 0..sub_w {
+            let src = ((sy * sub_w + sx) * 4) as usize;
+            let dst = (((oy + sy) * par_w + (ox + sx)) * 4) as usize;
+            par[dst] = sub[src];
+            par[dst + 1] = sub[src + 1];
+            par[dst + 2] = sub[src + 2];
+            par[dst + 3] = sub[src + 3];
+        }
+    }
+    par
+}
+
+fn is_not_found(t: Tuple) -> bool {
+    t.x == Tuple::NOT_FOUND.x && t.y == Tuple::NOT_FOUND.y
+}
+
+// ---------- CPU 检测 ----------
+
+#[test]
+fn cpu_detection_does_not_panic() {
+    let features = CpuFeatures::detect();
+    // 任意组合都合法，确保无 panic
+    let _ = features.has_avx2 || features.has_avx512;
+}
+
+// ---------- 输入校验 ----------
+
+#[test]
+fn find_bytes_null_pointer_returns_not_found() {
+    let sub = make_image(4, 4, (255, 0, 0, 255));
+    unsafe {
+        let t = FindBytes(
+            std::ptr::null(), 400, Tuple { x: 10, y: 10 },
+            sub.as_ptr(), sub.len(), Tuple { x: 4, y: 4 },
+            1.0, 0, 0, 0,
+        );
+        assert!(is_not_found(t));
+    }
+}
+
+#[test]
+fn find_bytes_zero_length_returns_not_found() {
+    let par = make_image(10, 10, (0, 0, 0, 255));
+    let sub = make_image(4, 4, (255, 0, 0, 255));
+    unsafe {
+        let t = FindBytes(
+            par.as_ptr(), 0, Tuple { x: 10, y: 10 },
+            sub.as_ptr(), sub.len(), Tuple { x: 4, y: 4 },
+            1.0, 0, 0, 0,
+        );
+        assert!(is_not_found(t));
+    }
+}
+
+#[test]
+fn find_bytes_sub_larger_than_par_returns_not_found() {
+    let par = make_image(4, 4, (0, 0, 0, 255));
+    let sub = make_image(10, 10, (255, 0, 0, 255));
+    unsafe {
+        let t = FindBytes(
+            par.as_ptr(), par.len(), Tuple { x: 4, y: 4 },
+            sub.as_ptr(), sub.len(), Tuple { x: 10, y: 10 },
+            1.0, 0, 0, 0,
+        );
+        assert!(is_not_found(t));
+    }
+}
+
+#[test]
+fn find_bytes_length_mismatch_returns_not_found() {
+    let par = make_image(10, 10, (0, 0, 0, 255));
+    let sub = make_image(4, 4, (255, 0, 0, 255));
+    unsafe {
+        let t = FindBytes(
+            par.as_ptr(), par.len() - 4, Tuple { x: 10, y: 10 },
+            sub.as_ptr(), sub.len(), Tuple { x: 4, y: 4 },
+            1.0, 0, 0, 0,
+        );
+        assert!(is_not_found(t));
+    }
+}
+
+#[test]
+fn find_bytes_zero_size_returns_not_found() {
+    let par = make_image(10, 10, (0, 0, 0, 255));
+    let sub = make_image(4, 4, (255, 0, 0, 255));
+    unsafe {
+        let t = FindBytes(
+            par.as_ptr(), par.len(), Tuple { x: 0, y: 10 },
+            sub.as_ptr(), sub.len(), Tuple { x: 4, y: 4 },
+            1.0, 0, 0, 0,
+        );
+        assert!(is_not_found(t));
+    }
+}
+
+// ---------- 精确匹配 ----------
+
+#[test]
+fn find_bytes_exact_match_top_left() {
+    let sub = make_image(4, 4, (255, 0, 0, 255));
+    let par = embed_image(20, 20, (0, 0, 0, 255), &sub, 4, 4, 0, 0);
+    unsafe {
+        let t = FindBytes(
+            par.as_ptr(), par.len(), Tuple { x: 20, y: 20 },
+            sub.as_ptr(), sub.len(), Tuple { x: 4, y: 4 },
+            1.0, 128, 128, 128,
+        );
+        assert_eq!(t.x, 0);
+        assert_eq!(t.y, 0);
+    }
+}
+
+#[test]
+fn find_bytes_exact_match_offset() {
+    let sub = make_image(4, 4, (10, 20, 30, 255));
+    let par = embed_image(20, 20, (200, 200, 200, 255), &sub, 4, 4, 7, 5);
+    unsafe {
+        let t = FindBytes(
+            par.as_ptr(), par.len(), Tuple { x: 20, y: 20 },
+            sub.as_ptr(), sub.len(), Tuple { x: 4, y: 4 },
+            1.0, 128, 128, 128,
+        );
+        assert_eq!(t.x, 7);
+        assert_eq!(t.y, 5);
+    }
+}
+
+#[test]
+fn find_bytes_exact_match_bottom_right() {
+    let sub = make_image(4, 4, (10, 20, 30, 255));
+    let par = embed_image(20, 20, (200, 200, 200, 255), &sub, 4, 4, 16, 16);
+    unsafe {
+        let t = FindBytes(
+            par.as_ptr(), par.len(), Tuple { x: 20, y: 20 },
+            sub.as_ptr(), sub.len(), Tuple { x: 4, y: 4 },
+            1.0, 128, 128, 128,
+        );
+        assert_eq!(t.x, 16);
+        assert_eq!(t.y, 16);
+    }
+}
+
+#[test]
+fn find_bytes_no_match_returns_not_found() {
+    let par = make_image(20, 20, (0, 0, 0, 255));
+    let sub = make_image(4, 4, (255, 0, 0, 255));
+    unsafe {
+        let t = FindBytes(
+            par.as_ptr(), par.len(), Tuple { x: 20, y: 20 },
+            sub.as_ptr(), sub.len(), Tuple { x: 4, y: 4 },
+            1.0, 128, 128, 128,
+        );
+        assert!(is_not_found(t));
+    }
+}
+
+// ---------- Region ----------
+
+#[test]
+fn find_bytes_in_region_out_of_bounds() {
+    let sub = make_image(4, 4, (10, 20, 30, 255));
+    let par = embed_image(20, 20, (0, 0, 0, 255), &sub, 4, 4, 0, 0);
+    let region = Region { x: 100, y: 100, width: 10, height: 10 };
+    unsafe {
+        let t = FindBytesInRegion(
+            par.as_ptr(), par.len(), Tuple { x: 20, y: 20 },
+            sub.as_ptr(), sub.len(), Tuple { x: 4, y: 4 },
+            region, 1.0, 128, 128, 128,
+        );
+        assert!(is_not_found(t));
+    }
+}
+
+#[test]
+fn find_bytes_in_region_too_small_for_sub() {
+    let sub = make_image(5, 5, (10, 20, 30, 255));
+    let par = embed_image(20, 20, (0, 0, 0, 255), &sub, 5, 5, 0, 0);
+    let region = Region { x: 0, y: 0, width: 3, height: 10 };
+    unsafe {
+        let t = FindBytesInRegion(
+            par.as_ptr(), par.len(), Tuple { x: 20, y: 20 },
+            sub.as_ptr(), sub.len(), Tuple { x: 5, y: 5 },
+            region, 1.0, 128, 128, 128,
+        );
+        assert!(is_not_found(t));
+    }
+}
+
+#[test]
+fn find_bytes_in_region_restricts_search() {
+    let sub = make_image(4, 4, (10, 20, 30, 255));
+    let par = embed_image(40, 40, (0, 0, 0, 255), &sub, 4, 4, 2, 2);
+    let region = Region { x: 0, y: 0, width: 10, height: 10 };
+    unsafe {
+        let t = FindBytesInRegion(
+            par.as_ptr(), par.len(), Tuple { x: 40, y: 40 },
+            sub.as_ptr(), sub.len(), Tuple { x: 4, y: 4 },
+            region, 1.0, 128, 128, 128,
+        );
+        assert_eq!(t.x, 2);
+        assert_eq!(t.y, 2);
+    }
+}
+
+// ---------- 容差 ----------
+
+#[test]
+fn tolerance_boundary_exact() {
+    let sub = make_image(4, 4, (100, 100, 100, 255));
+    let par = embed_image(20, 20, (0, 0, 0, 255), &sub, 4, 4, 5, 5);
+    unsafe {
+        let t = FindBytesWithTolerance(
+            par.as_ptr(), par.len(), Tuple { x: 20, y: 20 },
+            sub.as_ptr(), sub.len(), Tuple { x: 4, y: 4 },
+            1.0, 200, 200, 200, 0,
+        );
+        assert_eq!(t.x, 5);
+        assert_eq!(t.y, 5);
+    }
+}
+
+#[test]
+fn tolerance_allows_close_match() {
+    let sub = make_image(4, 4, (100, 100, 100, 255));
+    let approx = make_image(4, 4, (103, 98, 102, 255));
+    let par = embed_image(20, 20, (200, 200, 200, 255), &approx, 4, 4, 3, 3);
+    unsafe {
+        let t = FindBytesWithTolerance(
+            par.as_ptr(), par.len(), Tuple { x: 20, y: 20 },
+            sub.as_ptr(), sub.len(), Tuple { x: 4, y: 4 },
+            1.0, 200, 200, 200, 5,
+        );
+        assert_eq!(t.x, 3);
+        assert_eq!(t.y, 3);
+    }
+}
+
+#[test]
+fn tolerance_sub_larger_than_par_returns_not_found() {
+    let par = make_image(4, 4, (0, 0, 0, 255));
+    let sub = make_image(10, 10, (100, 100, 100, 255));
+    unsafe {
+        let t = FindBytesWithTolerance(
+            par.as_ptr(), par.len(), Tuple { x: 4, y: 4 },
+            sub.as_ptr(), sub.len(), Tuple { x: 10, y: 10 },
+            1.0, 200, 200, 200, 5,
+        );
+        assert!(is_not_found(t));
+    }
+}
+
+// ---------- FindAll ----------
+
+#[test]
+fn find_all_bytes_finds_multiple() {
+    let sub = make_image(4, 4, (255, 0, 0, 255));
+    let mut par = embed_image(40, 40, (0, 0, 0, 255), &sub, 4, 4, 2, 2);
+    par = embed_image_into(par, 40, &sub, 4, 4, 20, 20);
+
+    let region = Region { x: 0, y: 0, width: 40, height: 40 };
+    let config = FindAllConfig { max_results: 10, min_distance: 0, early_exit: false };
+    unsafe {
+        let results = FindAllBytesInRegion(
+            par.as_ptr(), par.len(), Tuple { x: 40, y: 40 },
+            sub.as_ptr(), sub.len(), Tuple { x: 4, y: 4 },
+            region, 1.0, 128, 128, 128, config,
+        );
+        assert!(results.count >= 2, "expected >= 2 matches, got {}", results.count);
+        FreeMultipleResults(results);
+    }
+}
+
+#[test]
+fn find_all_bytes_min_distance_enforced() {
+    let sub = make_image(4, 4, (255, 0, 0, 255));
+    let mut par = embed_image(40, 40, (0, 0, 0, 255), &sub, 4, 4, 2, 2);
+    par = embed_image_into(par, 40, &sub, 4, 4, 5, 5);
+    par = embed_image_into(par, 40, &sub, 4, 4, 30, 30);
+
+    let region = Region { x: 0, y: 0, width: 40, height: 40 };
+    let config = FindAllConfig { max_results: 20, min_distance: 10, early_exit: false };
+    unsafe {
+        let results = FindAllBytesInRegion(
+            par.as_ptr(), par.len(), Tuple { x: 40, y: 40 },
+            sub.as_ptr(), sub.len(), Tuple { x: 4, y: 4 },
+            region, 1.0, 128, 128, 128, config,
+        );
+        let slice = std::slice::from_raw_parts(results.points, results.count as usize).to_vec();
+        FreeMultipleResults(results);
+
+        for a in 0..slice.len() {
+            for b in (a + 1)..slice.len() {
+                let dx = (slice[a].x as i32 - slice[b].x as i32).abs();
+                let dy = (slice[a].y as i32 - slice[b].y as i32).abs();
+                assert!(
+                    dx >= 10 || dy >= 10,
+                    "points {:?} and {:?} violate min_distance",
+                    slice[a], slice[b]
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn find_all_bytes_null_pointer_returns_empty() {
+    let sub = make_image(4, 4, (255, 0, 0, 255));
+    let region = Region { x: 0, y: 0, width: 40, height: 40 };
+    let config = FindAllConfig { max_results: 10, min_distance: 0, early_exit: false };
+    unsafe {
+        let results = FindAllBytesInRegion(
+            std::ptr::null(), 0, Tuple { x: 40, y: 40 },
+            sub.as_ptr(), sub.len(), Tuple { x: 4, y: 4 },
+            region, 1.0, 128, 128, 128, config,
+        );
+        assert_eq!(results.count, 0);
+        assert!(results.points.is_null());
+    }
+}
+
+// ---------- color_equal ----------
+
+#[test]
+fn color_equality_within_error() {
+    let c1 = Rgba { r: 100, g: 150, b: 200, a: 255 };
+    let c2 = Rgba { r: 102, g: 153, b: 198, a: 255 };
+    unsafe {
+        assert!(color_equal(&c1, &c2, 5));
+        assert!(color_equal_rgb(&c1, &c2, 5, 5, 5));
+    }
+}
+
+#[test]
+fn color_inequality_beyond_error() {
+    let c1 = Rgba { r: 100, g: 150, b: 200, a: 255 };
+    let c2 = Rgba { r: 110, g: 160, b: 210, a: 255 };
+    unsafe {
+        assert!(!color_equal(&c1, &c2, 5));
+        assert!(!color_equal_rgb(&c1, &c2, 5, 5, 5));
+    }
+}
+
+#[test]
+fn color_equal_checks_alpha() {
+    let c1 = Rgba { r: 100, g: 100, b: 100, a: 255 };
+    let c2 = Rgba { r: 100, g: 100, b: 100, a: 0 };
+    unsafe {
+        assert!(!color_equal(&c1, &c2, 5));
+        assert!(color_equal_rgb(&c1, &c2, 5, 5, 5));
+    }
+}
+
+#[test]
+fn color_equal_null_returns_false() {
+    let c = Rgba { r: 0, g: 0, b: 0, a: 0 };
+    unsafe {
+        assert!(!color_equal(std::ptr::null(), &c, 5));
+        assert!(!color_equal(&c, std::ptr::null(), 5));
+        assert!(!color_equal_rgb(std::ptr::null(), &c, 5, 5, 5));
+    }
+}
+
+// ---------- proptest ----------
+mod proptests {
+    use super::*;
+    use proptest::prelude::*;
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(32))]
+
+        #[test]
+        fn prop_self_match_at_origin(
+            w in 4u32..=20,
+            h in 4u32..=20,
+            r in 0u8..=255,
+            g in 0u8..=255,
+            b in 0u8..=255,
+        ) {
+            let img = make_image(w, h, (r, g, b, 255));
+            let ignore = (r.wrapping_add(50), g.wrapping_add(50), b.wrapping_add(50));
+            unsafe {
+                let t = FindBytes(
+                    img.as_ptr(), img.len(), Tuple { x: w, y: h },
+                    img.as_ptr(), img.len(), Tuple { x: w, y: h },
+                    1.0, ignore.0, ignore.1, ignore.2,
+                );
+                prop_assert_eq!(t.x, 0);
+                prop_assert_eq!(t.y, 0);
+            }
+        }
+
+        #[test]
+        fn prop_color_equal_symmetric(
+            r1 in 0u8..=255, g1 in 0u8..=255, b1 in 0u8..=255, a1 in 0u8..=255,
+            r2 in 0u8..=255, g2 in 0u8..=255, b2 in 0u8..=255, a2 in 0u8..=255,
+            err in 0u8..=255,
+        ) {
+            let c1 = Rgba { r: r1, g: g1, b: b1, a: a1 };
+            let c2 = Rgba { r: r2, g: g2, b: b2, a: a2 };
+            unsafe {
+                let ab = color_equal(&c1, &c2, err);
+                let ba = color_equal(&c2, &c1, err);
+                prop_assert_eq!(ab, ba);
+            }
+        }
+
+        #[test]
+        fn prop_embedded_sub_found(
+            par_w in 8u32..=24,
+            par_h in 8u32..=24,
+            sub_w in 2u32..=4,
+            sub_h in 2u32..=4,
+            ox_frac in 0u32..=10,
+            oy_frac in 0u32..=10,
+        ) {
+            prop_assume!(sub_w < par_w && sub_h < par_h);
+            let ox = ox_frac % (par_w - sub_w + 1);
+            let oy = oy_frac % (par_h - sub_h + 1);
+            let sub = make_image(sub_w, sub_h, (200, 50, 75, 255));
+            let par = embed_image(par_w, par_h, (5, 5, 5, 255), &sub, sub_w, sub_h, ox, oy);
+            unsafe {
+                let t = FindBytes(
+                    par.as_ptr(), par.len(), Tuple { x: par_w, y: par_h },
+                    sub.as_ptr(), sub.len(), Tuple { x: sub_w, y: sub_h },
+                    1.0, 128, 128, 128,
+                );
+                prop_assert!(!is_not_found(t));
+            }
+        }
+
+        #[test]
+        fn prop_find_all_respects_min_distance(
+            min_dist in 1i32..=8,
+        ) {
+            let sub = make_image(3, 3, (255, 0, 0, 255));
+            let mut par = make_image(40, 40, (0, 0, 0, 255));
+            for gy in 0..5u32 {
+                for gx in 0..5u32 {
+                    par = embed_image_into(par, 40, &sub, 3, 3, gx * 7, gy * 7);
+                }
+            }
+            let region = Region { x: 0, y: 0, width: 40, height: 40 };
+            let config = FindAllConfig { max_results: 50, min_distance: min_dist, early_exit: false };
+            unsafe {
+                let results = FindAllBytesInRegion(
+                    par.as_ptr(), par.len(), Tuple { x: 40, y: 40 },
+                    sub.as_ptr(), sub.len(), Tuple { x: 3, y: 3 },
+                    region, 1.0, 128, 128, 128, config,
+                );
+                let points = std::slice::from_raw_parts(results.points, results.count as usize).to_vec();
+                FreeMultipleResults(results);
+
+                for a in 0..points.len() {
+                    for b in (a + 1)..points.len() {
+                        let dx = (points[a].x as i32 - points[b].x as i32).abs();
+                        let dy = (points[a].y as i32 - points[b].y as i32).abs();
+                        prop_assert!(dx >= min_dist || dy >= min_dist);
+                    }
+                }
+            }
+        }
+    }
+}
