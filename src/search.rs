@@ -43,8 +43,9 @@ pub(crate) unsafe fn find_bytes_core(imgs: &ImagePair, opts: &FindBytesOptions) 
             min_match_pixels: (sub_x as usize * sub_y as usize) as f64 * opts.match_rate,
         };
 
-        let result = (start_x..=end_x).into_par_iter().find_map_any(|i| {
-            for j in start_y..=end_y {
+        // 按行并行：图像行优先存储，行内 i 递增使候选窗口水平滑动，cache 复用更好。
+        let result = (start_y..=end_y).into_par_iter().find_map_any(|j| {
+            for i in start_x..=end_x {
                 if perform_detailed_match_tolerance(imgs, i, j, &tol_params) {
                     return Some(Tuple { x: i, y: j });
                 }
@@ -58,8 +59,9 @@ pub(crate) unsafe fn find_bytes_core(imgs: &ImagePair, opts: &FindBytesOptions) 
         opts.match_rate, opts.ignore_r, opts.ignore_g, opts.ignore_b,
     );
 
-    let result = (start_x..=end_x).into_par_iter().find_map_any(|i| {
-        for j in start_y..=end_y {
+    // 按行并行（理由同容差路径）。
+    let result = (start_y..=end_y).into_par_iter().find_map_any(|j| {
+        for i in start_x..=end_x {
             if dispatch_detailed_match(imgs, i, j, &match_params) {
                 return Some(Tuple { x: i, y: j });
             }
