@@ -14,10 +14,15 @@ thiserror = "1"
 
 [dev-dependencies]
 proptest = "1"
+criterion = "0.5"
 
 [lib]
 name = "findpoints"
 crate-type = ["dylib", "rlib"]
+
+[[bench]]
+name = "find"
+harness = false
 
 [profile.release]
 opt-level = 3
