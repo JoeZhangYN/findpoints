@@ -1,0 +1,197 @@
+# findpoints 优化重构计划 v2
+
+> 生成日期：2026-05-22
+> 基线实测：`cargo test` 27/27 全绿；`cargo clippy --all-targets -- -D warnings -W clippy::unwrap_used -W clippy::expect_used -W clippy::panic -W clippy::redundant_clone` **7 errors**
+> 上一版 `plan.md`（2026-04-15 整改计划）内容已全部落地（git d52ae56..f788420），本文件替换之。
+
+---
+
+## 共同前提
+
+- **意图**：在不破坏 FFI ABI 的前提下，把单文件 1534 行的暴力模板匹配库重构为**高内聚模块结构**，修正三个正确性问题，做 SIMD/并行常数优化，并引入**稀有锚点 + 两阶段扫描**把算法复杂度从 `O(par×sub)` 量级压下来。
+- **用户指定优先级**：③ 正确性 → ② SIMD 微优化 → ① 算法重构，整体高内聚。
+- **硬约束**：
+  - **FFI ABI 不变**：7 个 `#[no_mangle] extern "C"` 函数签名（参数顺序/类型/返回值）与全部 `#[repr(C)]` 类型布局保持兼容，C# 侧 `csharp/FindPoints/Native.cs` 零修改。
+  - 禁 `.unwrap()` / `.expect()` / `panic!`（生产代码）；禁 `Result::unwrap_or_else`（`clippy.toml` disallowed-methods）。
+  - 保留 AVX512 / AVX2 / scalar 三档运行时分派。
+  - 错误类型用 `thiserror`。
+  - 算法重构**不得改变可观察语义**：两阶段结果集必须与暴力扫描逐元素一致（proptest 对拍保证）。
+- **成功判据**：
+  1. `cargo clippy --all-targets -- -D warnings -W clippy::unwrap_used -W clippy::expect_used -W clippy::panic -W clippy::redundant_clone` → **0 errors**（基线 7）。
+  2. `cargo test --release` 全绿（27 现有 + 新增 ≈ 12~15）。
+  3. C# 侧不改即可 `dotnet build` + 运行 `Program.cs`。
+  4. criterion 基准：典型场景（全屏 par 找小图标 sub）精确路径有可测量提速；任一场景不退化 > 5%。
+- **不做什么**：
+  - 不改 FFI 导出函数签名 / `#[repr(C)]` 布局。
+  - 不引入 `async` / tokio。
+  - 不上完整六边形架构 —— 此库是纯计算 **functional core**，模块化即可，不为抽象造 trait/port。
+
+---
+
+## P0 设计期约束面板
+
+1. **类型设计**：`MatchParams` / `ToleranceParams` / `ImagePair` 维持内部结构体（非 `repr(C)`）；新增 `Anchor { offset_in_sub: (u32,u32), rgb: (u8,u8,u8) }`、`Candidate(u32,u32)` newtype 把"锚点位置 vs sub 左上角位置"的换算不变量上移到类型层。
+2. **副作用显式化**：所有内核函数维持 `unsafe fn`（FFI 指针解引用 + `target_feature`）；新增 pub fn 仅 `error.rs` 的 `FindError`，无 async / 全局可变状态（`CPU_FEATURES` 仍为 `LazyLock` 只读）。
+3. **管道设计**：复用现有装配点 —— `find_bytes_core` / `find_all_bytes_core` 作为编排入口；两阶段扫描作为其内部可选前置 pass，不新增 FFI 入口。
+4. **抽象决策**：不新建 trait。SIMD 三档维持独立 `unsafe fn` + `dispatch_*` 运行时选择（trait object 有 vtable 开销，泛型单态化需把 dispatch 上移到顶层，收益不抵改动）。模块拆分是物理边界（内聚），非抽象。
+5. **错误链路**：`FindError` 只在内部流转；FFI 边界维持 `Err(_) => NOT_FOUND / empty_multiple_results()`（改 error-code 出参会破 ABI，列为未来方向）。
+6. **SSOT 与不变量归位**：`Tuple::NOT_FOUND = {245760,143640}` sentinel 维持（改需破 ABI）；`MultipleResults` 内存所有权 SSOT = `ffi.rs`（唯一 `forget` / `from_raw_parts` 处）。
+7. **数据演化**：无持久化 schema，不涉及。
+
+---
+
+## Phase 0 — 高内聚模块拆分（纯代码移动，行为零变化）
+
+当前 `src/lib.rs` 单文件 1534 行焊死 6 个 bounded context。在单文件上做后续 3 个 Phase 会让 diff 不可读 —— **先拆好结构，后续每步 diff 才聚焦**。本 Phase 只移动代码，不改逻辑。
+
+目标结构（每文件 ELOC 目标 ≤200）：
+
+```
+src/
+  lib.rs        composition root：mod 声明 + pub use 重导出，零业务
+  error.rs      FindError
+  types.rs      #[repr(C)] 数据类型：Tuple / Rgba / Region / MultipleResults / FindAllConfig
+  ffi.rs        7 个 #[no_mangle] extern "C" 函数 + MultipleResults 内存交接（唯一 forget/from_raw_parts）
+  cpu.rs        CpuFeatures + detect + CPU_FEATURES LazyLock
+  image.rs      ImagePair + from_raw 校验 + build_match_params + resolve_scan_range
+  search.rs     find_bytes_core / find_all_bytes_core 并行编排
+  kernel/
+    mod.rs      MatchParams / ToleranceParams + 公共 helper(first_pixel_fast_check / finalize_match) + dispatch_detailed_match
+    exact.rs    perform_detailed_match_avx512 / _avx2 / _standard
+    tolerance.rs perform_detailed_match_tolerance + color_match_with_tolerance
+    color.rs    color_equal* / color_equal_rgb* 的 SIMD + 标量
+```
+
+- 拆分轴 = 变更轴：改 ABI 布局只动 `types.rs`，改导出函数只动 `ffi.rs`，改 SIMD 实现只动 `kernel/`。
+- `#[no_mangle]` 导出符号名与模块路径无关，移动后导出表不变。
+- **验证**：`cargo test` 仍 27/27；`dumpbin /exports`（或 `nm -D`）对比 `.dll` 导出符号与移动前一致。clippy 此时仍 7 errors（未修，Phase 1 处理）。
+
+**Commit C0**：`refactor: 拆分单文件为高内聚模块（行为不变）`
+
+---
+
+## Phase 1 — 正确性修复（对应分析 ③）
+
+### 1a. strip 边界重叠 → 重复点
+
+`find_all_bytes_core` 中 strip N 的内层 `j` 上界为 `strip_start + strip_height`，strip N+1 下界也是 `strip_start + strip_height` —— **同一行被两个 strip 各扫一次**。`min_distance=0` 时不去重 → 输出重复点。
+
+- 修复：strip 的 `j` 范围改为半开区间不相交（`strip_start_y .. strip_start_y + strip_height`，最后一 strip 收口到 `region_end_y - sub_y` 含端点）。
+- 测试：`find_all_no_duplicate_at_strip_boundary` —— 在 strip 边界行（`y = strip_height`）放一个匹配，`min_distance=0`，断言 `count == 1`。
+
+### 1b. `find_all_bytes_core` 收集逻辑重写：`Mutex<Vec>` → rayon `fold`/`reduce` 无锁
+
+此项是**一处重写同时解决四件事**（收集逻辑是共同载体，拆开做要改两遍）：
+
+- 消除 3 处 `lock().unwrap_or_else(...)` → clippy `disallowed_methods` 6 errors 归零。
+- `min_distance` 去重移到**合并后单线程**执行，按 `(y, x)` 确定顺序遍历 → 结果**确定**（修非确定性）。
+- `max_results` 改为**硬上限**：合并后按确定顺序截断（参数名 `maxResults` 与 C# 包装均暗示硬上限语义）。
+- 并行段全程无锁（本属分析 ② ⑥，载体相同合并做）。
+
+实现：每个 rayon strip `fold` 进 thread-local `Vec<Tuple>`，`reduce` 拼接；`early_exit` 仍用 `AtomicI32` 计数做提前返回。
+
+> 语义变化（预期、需 ExitPlanMode 确认）：① `min_distance=0` 不再有重复点；② `early_exit=false` 时结果按 `max_results` 截断（原先不截断）；③ 去重结果变确定。三者均为缺陷修复方向。
+
+测试：`find_all_max_results_hard_cap`、`find_all_min_distance_deterministic`（同输入跑 5 次结果相等）。
+
+### 1c. `too_many_arguments` @ 测试 helper
+
+`embed_image_into`（tests mod，8 参数）→ 包 `EmbedSpec` 结构体，或就近 `#[allow(clippy::too_many_arguments)]`（测试代码，`clippy.toml` 认可测试豁免）。
+
+**Phase 1 结束门控**：clippy **7 → 0**；`cargo test` 全绿 + 新增 ≈ 4 测试。
+
+**Commit C1**：`fix: 修正 strip 重叠重复点 + find_all 收集逻辑确定化`
+**Commit C2**：`fix: 测试 helper 参数收敛 + clippy 门控归零`
+
+---
+
+## Phase 2 — SIMD / 并行微优化（对应分析 ②）
+
+> 分析 ⑥（Mutex→reduce）已在 Phase 1 1b 完成，本 Phase 不重复。
+
+### 2a. 循环不变量外提
+
+`kernel/exact.rs`：`perform_detailed_match_avx512` 的 3 个 `_mm512_set_epi8` shuffle 常量当前在四层循环最内层 `for vec_idx` 重建；AVX2 的 `_mm256_set1_epi32(0xFF)` 同理。提到函数顶部（或 `const`）。
+> LLVM LICM **可能**已外提 —— 改动前 `cargo rustc --release -- --emit asm` 确认；无论如何源码层放最内层是反模式，手动外提零风险且改善可读性。
+
+### 2b. 容差路径 SIMD 化
+
+`kernel/tolerance.rs` 的 `perform_detailed_match_tolerance` 当前纯标量。加 AVX2/AVX512 内核：
+- `abs_diff(a,b) = _mm256_subs_epu8(a,b) | _mm256_subs_epu8(b,a)`（饱和减双向取或）。
+- `_mm256_subs_epu8(abs_diff, tol_broadcast)` 结果为 0 ⇔ `abs_diff ≤ tol`。
+- 维持标量 fallback；`dispatch_detailed_match_tolerance` 按 `CPU_FEATURES` 选择。
+- 测试 `tolerance_simd_matches_scalar`：随机图像 SIMD 与标量路径**逐结果对拍**。
+
+### 2c. `find_bytes_core` 并行方向：按列 → 按行
+
+当前 `(start_x..=end_x).into_par_iter()` 按列并行；图像行优先存储，按列并行 task 跳跃访存。改 `(start_y..=end_y).into_par_iter()`，行内连续访存改善 cache 命中。`find_map_any` 语义不受影响（不承诺具体返回哪个匹配点；现有测试均为唯一匹配）。
+> 标注：Phase 3 两阶段落地后并行结构改为"按候选并行"，本项会被自然覆盖 —— Phase 2 先做轻量版以独立验证 cache 收益。
+
+**Phase 2 结束门控**：clippy 0；`cargo test` 全绿（行为不变，对拍测试保证）。
+
+**Commit C3**：`perf: SIMD 循环不变量外提`
+**Commit C4**：`perf: 容差路径 SIMD 化 + SIMD/标量对拍测试`
+**Commit C5**：`perf: find_bytes 并行改按行以改善 cache locality`
+
+---
+
+## Phase 3 — 算法重构：稀有锚点 + 两阶段扫描（对应分析 ①）
+
+当前对 `par_pixels` 个候选逐个 `detailed_match`。锚点固定为 `sub[0]`，若该像素是常见背景色则过滤失效。
+
+### 3a. 引入 criterion 基准（先建，防退化基线）
+
+`Cargo.toml` 加 `[dev-dependencies] criterion = "0.5"` + `[[bench]]`。`benches/find.rs` 覆盖：精确 / 容差 / find_all 三路径 ×（大 par 小 sub、稀疏锚点、稠密锚点退化）场景。先在 Phase 2 完成态跑出基线数。
+
+### 3b. `anchor.rs` — 稀有锚点选择
+
+- 对 `sub` 采样 K（≈16）个候选像素（角点 + 网格采样）。
+- 对每个候选色在 `par` 中 SIMD 计数出现次数，带阈值早停（超过 `par_pixels/4` 即放弃该候选）。
+- 选出现次数最少者为 `Anchor`，记录其 `offset_in_sub`。
+- 全部候选都过密 → 返回 `None`。
+
+### 3c. 两阶段 search + 自适应 fallback
+
+- `Anchor` 选中 → **Pass 1** 再扫 `par` 收集锚点色全部位置（SIMD，类 `memchr` 思路）→ `Vec<Candidate>`；**Pass 2** `candidates.into_par_iter()` 验证，候选位置经 `offset_in_sub` 换算回 sub 左上角坐标 + 边界检查后调既有 `dispatch_detailed_match`。
+- `Anchor` 为 `None`（图像过于均匀）→ **fallback** 退回 Phase 2 的暴力全扫，保证不退化。
+- 两阶段对精确路径与容差路径均适用。
+
+### 3d. proptest 对拍（零语义变化保证）
+
+`prop_two_phase_equals_bruteforce`：随机 par/sub，断言两阶段 `FindBytes` 结果 == 强制暴力路径结果（同一坐标或同为 NOT_FOUND）。`find_all` 同理对拍结果集。
+
+### 3e. criterion 复测
+
+对比 3a 基线，确认典型场景提速、无场景退化 > 5%。结果记入 commit message。
+
+**Phase 3 结束门控**：clippy 0；`cargo test` 全绿；criterion 达标。
+
+**Commit C6**：`test: 引入 criterion 基准`
+**Commit C7**：`perf: 稀有锚点 + 两阶段扫描/验证 + 暴力 fallback`
+**Commit C8**：`test: 两阶段 vs 暴力 proptest 对拍 + 基准复测`
+
+---
+
+## 验证门控（每 Phase 结束必跑）
+
+```bash
+cargo clippy --all-targets -- -D warnings -W clippy::unwrap_used -W clippy::expect_used -W clippy::panic -W clippy::redundant_clone
+cargo test --release
+cargo build --release   # 产出 dll，Phase 0 后比对导出符号表
+```
+
+Phase 3 额外：`cargo bench`。
+
+---
+
+## 风险与回滚
+
+| 风险 | 缓解 |
+|---|---|
+| Phase 0 移动代码破坏 dll 导出符号 | `dumpbin /exports` 比对；`#[no_mangle]` 与模块路径无关，理论安全 |
+| 容差 SIMD 饱和减边界错误 | SIMD↔标量逐结果对拍测试（2b） |
+| 两阶段算法在均匀图像上退化 | 自适应 fallback 退回暴力；criterion 稠密场景用例防退化 |
+| 两阶段引入语义漂移 | proptest 对拍暴力结果集（3d），不一致即 fail |
+| Phase 1 语义变化影响现有调用方 | 三处变化均为缺陷修复；ExitPlanMode 审批确认无人依赖旧行为 |
+
+每个 commit 自成可编译可测；门控失败不推进下一 commit。
