@@ -11,6 +11,8 @@ fn make_image(w: u32, h: u32, color: (u8, u8, u8, u8)) -> Vec<u8> {
     v
 }
 
+// 测试便利 helper：8 参数无害；clippy 无 too_many_arguments 的 in-tests 配置项，故就近豁免。
+#[allow(clippy::too_many_arguments)]
 fn embed_image(
     par_w: u32, par_h: u32, bg: (u8, u8, u8, u8),
     sub: &[u8], sub_w: u32, sub_h: u32, ox: u32, oy: u32,
@@ -342,6 +344,90 @@ fn find_all_bytes_null_pointer_returns_empty() {
         );
         assert_eq!(results.count, 0);
         assert!(results.points.is_null());
+    }
+}
+
+#[test]
+fn find_all_no_duplicate_points_min_distance_zero() {
+    // par 高度跨越旧 strip_height(50) 边界，在 y=50 放匹配点。
+    // 旧 strip 方案会令该行被相邻两 strip 各扫一次 → 重复点；新方案按行无重叠。
+    let sub = make_image(4, 4, (255, 0, 0, 255));
+    let mut par = make_image(60, 120, (0, 0, 0, 255));
+    par = embed_image_into(par, 60, &sub, 4, 4, 10, 10);
+    par = embed_image_into(par, 60, &sub, 4, 4, 10, 50);
+    par = embed_image_into(par, 60, &sub, 4, 4, 10, 90);
+    let region = Region { x: 0, y: 0, width: 60, height: 120 };
+    let config = FindAllConfig { max_results: 100, min_distance: 0, early_exit: false };
+    unsafe {
+        let results = FindAllBytesInRegion(
+            par.as_ptr(), par.len(), Tuple { x: 60, y: 120 },
+            sub.as_ptr(), sub.len(), Tuple { x: 4, y: 4 },
+            region, 1.0, 128, 128, 128, config,
+        );
+        let mut pts =
+            std::slice::from_raw_parts(results.points, results.count as usize).to_vec();
+        FreeMultipleResults(results);
+
+        let total = pts.len();
+        pts.sort_unstable_by_key(|p| (p.y, p.x));
+        pts.dedup_by(|a, b| a.x == b.x && a.y == b.y);
+        assert_eq!(pts.len(), total, "min_distance=0 时结果含重复点");
+        assert!(pts.iter().any(|p| p.x == 10 && p.y == 50), "应找到 strip 边界处的匹配");
+    }
+}
+
+#[test]
+fn find_all_max_results_hard_cap() {
+    // early_exit=false 时 max_results 仍须作硬上限截断。
+    let sub = make_image(3, 3, (255, 0, 0, 255));
+    let mut par = make_image(60, 60, (0, 0, 0, 255));
+    for k in 0..5u32 {
+        par = embed_image_into(par, 60, &sub, 3, 3, k * 10, k * 10);
+    }
+    let region = Region { x: 0, y: 0, width: 60, height: 60 };
+    let config = FindAllConfig { max_results: 2, min_distance: 0, early_exit: false };
+    unsafe {
+        let results = FindAllBytesInRegion(
+            par.as_ptr(), par.len(), Tuple { x: 60, y: 60 },
+            sub.as_ptr(), sub.len(), Tuple { x: 3, y: 3 },
+            region, 1.0, 128, 128, 128, config,
+        );
+        let count = results.count;
+        FreeMultipleResults(results);
+        assert_eq!(count, 2, "max_results 未作硬上限，count={}", count);
+    }
+}
+
+#[test]
+fn find_all_min_distance_deterministic() {
+    // 同输入多次运行，结果集逐元素一致（去重不再依赖并行发现顺序）。
+    let sub = make_image(3, 3, (255, 0, 0, 255));
+    let mut par = make_image(40, 40, (0, 0, 0, 255));
+    for gy in 0..6u32 {
+        for gx in 0..6u32 {
+            par = embed_image_into(par, 40, &sub, 3, 3, gx * 5, gy * 5);
+        }
+    }
+    let region = Region { x: 0, y: 0, width: 40, height: 40 };
+    let config = FindAllConfig { max_results: 100, min_distance: 6, early_exit: false };
+    let run = || unsafe {
+        let results = FindAllBytesInRegion(
+            par.as_ptr(), par.len(), Tuple { x: 40, y: 40 },
+            sub.as_ptr(), sub.len(), Tuple { x: 3, y: 3 },
+            region, 1.0, 128, 128, 128, config,
+        );
+        let v = std::slice::from_raw_parts(results.points, results.count as usize).to_vec();
+        FreeMultipleResults(results);
+        v
+    };
+    let first = run();
+    assert!(!first.is_empty(), "应至少找到一些点");
+    for _ in 0..4 {
+        let again = run();
+        assert_eq!(first.len(), again.len(), "结果数量在多次运行间不一致");
+        for (a, b) in first.iter().zip(&again) {
+            assert!(a.x == b.x && a.y == b.y, "结果在多次运行间不一致: {:?} vs {:?}", a, b);
+        }
     }
 }
 

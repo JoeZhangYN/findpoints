@@ -2,7 +2,6 @@
 
 use rayon::prelude::*;
 use std::sync::atomic::{AtomicI32, Ordering};
-use std::sync::Mutex;
 
 use crate::image::{resolve_scan_range, ImagePair};
 use crate::kernel::dispatch_detailed_match;
@@ -72,6 +71,12 @@ pub(crate) unsafe fn find_bytes_core(imgs: &ImagePair, opts: &FindBytesOptions) 
 
 /// 多点查找核心实现。
 ///
+/// 三段式：并行按行扫描（每行独立 `Vec`，无锁）→ `collect` 保序收集（按 (y,x)
+/// 升序）→ 单线程 `min_distance` 贪心去重 + `max_results` 硬截断。
+///
+/// 每个候选行 `j` 仅由一个 rayon 迭代处理，天然无重叠——消除了旧 strip 方案
+/// 边界行被两个 strip 各扫一次导致的重复点。
+///
 /// # Safety
 /// 见 `crate::kernel::dispatch_detailed_match`。返回的 `MultipleResults.points`
 /// 必须通过 `FreeMultipleResults` 释放。
@@ -99,59 +104,76 @@ pub(crate) unsafe fn find_all_bytes_core(
         opts.match_rate, opts.ignore_r, opts.ignore_g, opts.ignore_b,
     );
 
-    let capacity = config.max_results.max(0) as usize;
-    let results: Mutex<Vec<Tuple>> = Mutex::new(Vec::with_capacity(capacity));
+    // 候选起点 (i, j) 的合法上界（含）。
+    let last_i = region_end_x - sub_x;
+    let last_j = region_end_y - sub_y;
+    let max_results = config.max_results.max(0);
     let found_count = AtomicI32::new(0);
 
-    let strip_height = (sub_y as usize).max(50);
-    let num_strips = ((region_end_y - region.y) as usize).div_ceil(strip_height);
-
-    (0..num_strips).into_par_iter().for_each(|strip_idx| {
-        let strip_start_y = region.y + (strip_idx * strip_height) as u32;
-        let strip_end_y = (strip_start_y + strip_height as u32 + sub_y).min(region_end_y);
-
-        if config.early_exit && found_count.load(Ordering::Relaxed) >= config.max_results {
-            return;
-        }
-
-        for j in strip_start_y..=strip_end_y.saturating_sub(sub_y) {
-            for i in region.x..=region_end_x - sub_x {
-                if config.early_exit && found_count.load(Ordering::Relaxed) >= config.max_results {
-                    return;
-                }
-
-                if !dispatch_detailed_match(imgs, i, j, &match_params) {
-                    continue;
-                }
-
-                if config.min_distance > 0 {
-                    let mut guard = results.lock().unwrap_or_else(|e| e.into_inner());
-                    let too_close = guard.iter().any(|existing| {
-                        let dx = (existing.x as i32 - i as i32).abs();
-                        let dy = (existing.y as i32 - j as i32).abs();
-                        dx < config.min_distance && dy < config.min_distance
-                    });
-                    if !too_close {
-                        guard.push(Tuple { x: i, y: j });
+    // Pass 1：并行按行扫描。`collect` 保持顺序 → matches 按 (y, x) 升序。
+    let matches: Vec<Tuple> = (region.y..=last_j)
+        .into_par_iter()
+        .flat_map_iter(|j| {
+            let mut row: Vec<Tuple> = Vec::new();
+            let exhausted =
+                config.early_exit && found_count.load(Ordering::Relaxed) >= max_results;
+            if !exhausted {
+                for i in region.x..=last_i {
+                    if dispatch_detailed_match(imgs, i, j, &match_params) {
+                        row.push(Tuple { x: i, y: j });
                         found_count.fetch_add(1, Ordering::Relaxed);
+                        if config.early_exit
+                            && found_count.load(Ordering::Relaxed) >= max_results
+                        {
+                            break;
+                        }
                     }
-                } else {
-                    results
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .push(Tuple { x: i, y: j });
-                    found_count.fetch_add(1, Ordering::Relaxed);
                 }
             }
+            row.into_iter()
+        })
+        .collect();
+
+    // Pass 2：单线程后处理，结果确定。
+    let kept = postprocess_matches(matches, config.min_distance, max_results);
+    into_multiple_results(kept)
+}
+
+/// `min_distance` 贪心去重 + `max_results` 硬截断。
+///
+/// 输入须按 (y, x) 升序——贪心遍历顺序固定，故输出确定。
+fn postprocess_matches(matches: Vec<Tuple>, min_distance: i32, max_results: i32) -> Vec<Tuple> {
+    let cap = max_results.max(0) as usize;
+
+    let mut kept: Vec<Tuple> = if min_distance > 0 {
+        let mut acc: Vec<Tuple> = Vec::new();
+        for p in matches {
+            let too_close = acc.iter().any(|e| {
+                let dx = (e.x as i32 - p.x as i32).abs();
+                let dy = (e.y as i32 - p.y as i32).abs();
+                dx < min_distance && dy < min_distance
+            });
+            if !too_close {
+                acc.push(p);
+            }
         }
-    });
+        acc
+    } else {
+        matches
+    };
 
-    let mut final_results = results.into_inner().unwrap_or_else(|e| e.into_inner());
-    let count = final_results.len() as i32;
-    let capacity = final_results.capacity() as i32;
-    let points = final_results.as_mut_ptr();
-    std::mem::forget(final_results);
+    if kept.len() > cap {
+        kept.truncate(cap);
+    }
+    kept
+}
 
+/// 把拥有所有权的 `Vec<Tuple>` 移交为 FFI 的 `MultipleResults`（裸指针 + forget）。
+fn into_multiple_results(mut v: Vec<Tuple>) -> MultipleResults {
+    let count = v.len() as i32;
+    let capacity = v.capacity() as i32;
+    let points = v.as_mut_ptr();
+    std::mem::forget(v);
     MultipleResults { points, count, capacity }
 }
 
