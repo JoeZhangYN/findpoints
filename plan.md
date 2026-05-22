@@ -195,3 +195,32 @@ Phase 3 额外：`cargo bench`。
 | Phase 1 语义变化影响现有调用方 | 三处变化均为缺陷修复；ExitPlanMode 审批确认无人依赖旧行为 |
 
 每个 commit 自成可编译可测；门控失败不推进下一 commit。
+
+---
+
+## 执行结果（2026-05-22 实测）
+
+| 阶段 | 结果 | commit |
+|---|---|---|
+| Phase 0 模块拆分 | ✅ 单文件拆为 11 文件高内聚结构，行为不变 | cb5cdc2 / 60bab2a |
+| Phase 1 正确性 | ✅ strip 重叠 / 非确定 / max_results 三问题修复，clippy 7→0 | 86267eb |
+| Phase 2 SIMD 微优化 | ✅ 常量外提 + 容差 SIMD 化（三档对拍）+ 并行按行 | 11380fd / 4f7c6d0 / e225e62 |
+| Phase 3 criterion 基准 | ✅ benches/find.rs | 48ac715 |
+| **Phase 3 两阶段算法** | ❌ **经 criterion 实测否决并回退** | — |
+
+### Phase 3 两阶段算法否决记录
+
+两阶段（稀有锚点 + Pass 1 收集候选 + Pass 2 验证）正确性通过（proptest 对拍
+两阶段结果集 == 暴力结果集），但 criterion 实测 `find_bytes` **+1463%**（慢约
+15×），属严重负优化，已回退（代码未进入提交历史）。
+
+**根因**：`first_pixel_fast_check` 本身已是「内联在扫描里的锚点过滤」——只要
+`sub[0]` 在主图中稀有（噪声 / 复杂背景下几乎总成立），暴力扫描中绝大多数候选
+在 first-pixel 检查处即秒退，暴力本质已是 **O(par) 的并行扫描**（实测 ~86 µs）。
+两阶段的 `pick_rare_anchor` + `collect_candidates` 是两遍单线程全扫主图，固定
+开销 ~1.3 ms，远超整个 16 核并行暴力。
+
+初版分析①「暴力是 O(par×sub)」的前提**错误**——它忽略了 first-pixel 剪枝的
+实际效果。两阶段仅在 `sub[0]` 恰为常见色（first-pixel 失效）时才可能有利，
+而那种情况的正确解法是改进 SIMD 内核的内联锚点选择，而非外挂 Pass；但选稀有
+锚点必须预扫主图，开销 ≥ 暴力本身——构成死结。故 Phase 3 算法重构部分否决。
