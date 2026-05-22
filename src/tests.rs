@@ -278,6 +278,70 @@ fn tolerance_sub_larger_than_par_returns_not_found() {
     }
 }
 
+#[test]
+fn tolerance_simd_matches_scalar() {
+    // 容差三档（标量/AVX2/AVX512）对每个候选点逐结果对拍。
+    use crate::image::ImagePair;
+    use crate::kernel::tolerance::{
+        perform_detailed_match_tolerance_avx2, perform_detailed_match_tolerance_avx512,
+        perform_detailed_match_tolerance_standard, ToleranceParams,
+    };
+
+    fn pseudo_image(w: u32, h: u32, seed: u32) -> Vec<u8> {
+        let mut s = seed;
+        let n = (w * h * 4) as usize;
+        let mut v = Vec::with_capacity(n);
+        for _ in 0..n {
+            s = s.wrapping_mul(1664525).wrapping_add(1013904223);
+            v.push((s >> 24) as u8);
+        }
+        v
+    }
+
+    let feat = CpuFeatures::detect();
+    let (par_w, par_h) = (37u32, 29u32);
+    let (sub_w, sub_h) = (19u32, 7u32); // 19 像素 → AVX512 1 满块+3 尾, AVX2 2 满块+3 尾
+    let mut par = pseudo_image(par_w, par_h, 0x1234_5678);
+    // 塞入 ignore 像素，覆盖 SIMD 的 ignore 聚合路径。
+    for k in (0..(par_w * par_h)).step_by(13) {
+        let o = (k * 4) as usize;
+        par[o] = 200;
+        par[o + 1] = 200;
+        par[o + 2] = 200;
+    }
+    let sub = pseudo_image(sub_w, sub_h, 0x9ABC_DEF0);
+
+    unsafe {
+        let imgs = ImagePair::from_raw(
+            par.as_ptr(), par.len(), Tuple { x: par_w, y: par_h },
+            sub.as_ptr(), sub.len(), Tuple { x: sub_w, y: sub_h },
+        )
+        .expect("有效图像对");
+
+        for tol in [0i32, 8, 32, 128, 255] {
+            let tp = ToleranceParams {
+                ignore_r: 200, ignore_g: 200, ignore_b: 200,
+                tolerance: tol,
+                first_pixel_rgb: (sub[0], sub[1], sub[2]),
+                min_match_pixels: (sub_w as usize * sub_h as usize) as f64 * 0.5,
+            };
+            for j in 0..=(par_h - sub_h) {
+                for i in 0..=(par_w - sub_w) {
+                    let scalar = perform_detailed_match_tolerance_standard(&imgs, i, j, &tp);
+                    if feat.has_avx2 {
+                        let v = perform_detailed_match_tolerance_avx2(&imgs, i, j, &tp);
+                        assert_eq!(scalar, v, "AVX2≠标量 @ ({i},{j}) tol={tol}");
+                    }
+                    if feat.has_avx512 {
+                        let v = perform_detailed_match_tolerance_avx512(&imgs, i, j, &tp);
+                        assert_eq!(scalar, v, "AVX512≠标量 @ ({i},{j}) tol={tol}");
+                    }
+                }
+            }
+        }
+    }
+}
+
 // ---------- FindAll ----------
 
 #[test]
