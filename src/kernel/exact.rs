@@ -32,6 +32,27 @@ pub(crate) unsafe fn perform_detailed_match_avx512(
     let ignore_color_g = _mm512_set1_epi8(params.ignore_g as i8);
     let ignore_color_b = _mm512_set1_epi8(params.ignore_b as i8);
 
+    // 循环不变量：RGBA 交错 → 单通道聚拢的 shuffle 控制向量。
+    // 提到候选循环外构造一次（旧代码在四层循环最内层重建）。
+    let shuffle_r = _mm512_set_epi8(
+        60, 56, 52, 48, 44, 40, 36, 32, 28, 24, 20, 16, 12, 8, 4, 0,
+        60, 56, 52, 48, 44, 40, 36, 32, 28, 24, 20, 16, 12, 8, 4, 0,
+        60, 56, 52, 48, 44, 40, 36, 32, 28, 24, 20, 16, 12, 8, 4, 0,
+        60, 56, 52, 48, 44, 40, 36, 32, 28, 24, 20, 16, 12, 8, 4, 0,
+    );
+    let shuffle_g = _mm512_set_epi8(
+        61, 57, 53, 49, 45, 41, 37, 33, 29, 25, 21, 17, 13, 9, 5, 1,
+        61, 57, 53, 49, 45, 41, 37, 33, 29, 25, 21, 17, 13, 9, 5, 1,
+        61, 57, 53, 49, 45, 41, 37, 33, 29, 25, 21, 17, 13, 9, 5, 1,
+        61, 57, 53, 49, 45, 41, 37, 33, 29, 25, 21, 17, 13, 9, 5, 1,
+    );
+    let shuffle_b = _mm512_set_epi8(
+        62, 58, 54, 50, 46, 42, 38, 34, 30, 26, 22, 18, 14, 10, 6, 2,
+        62, 58, 54, 50, 46, 42, 38, 34, 30, 26, 22, 18, 14, 10, 6, 2,
+        62, 58, 54, 50, 46, 42, 38, 34, 30, 26, 22, 18, 14, 10, 6, 2,
+        62, 58, 54, 50, 46, 42, 38, 34, 30, 26, 22, 18, 14, 10, 6, 2,
+    );
+
     let mut matched_pixels = 0usize;
     let mut total_checked_pixels = 0usize;
 
@@ -60,25 +81,6 @@ pub(crate) unsafe fn perform_detailed_match_avx512(
 
                     let sub_pixels = _mm512_loadu_si512(numbers2.as_ptr().add(sub_offset) as *const __m512i);
                     let par_pixels = _mm512_loadu_si512(numbers1.as_ptr().add(par_offset) as *const __m512i);
-
-                    let shuffle_r = _mm512_set_epi8(
-                        60, 56, 52, 48, 44, 40, 36, 32, 28, 24, 20, 16, 12, 8, 4, 0,
-                        60, 56, 52, 48, 44, 40, 36, 32, 28, 24, 20, 16, 12, 8, 4, 0,
-                        60, 56, 52, 48, 44, 40, 36, 32, 28, 24, 20, 16, 12, 8, 4, 0,
-                        60, 56, 52, 48, 44, 40, 36, 32, 28, 24, 20, 16, 12, 8, 4, 0,
-                    );
-                    let shuffle_g = _mm512_set_epi8(
-                        61, 57, 53, 49, 45, 41, 37, 33, 29, 25, 21, 17, 13, 9, 5, 1,
-                        61, 57, 53, 49, 45, 41, 37, 33, 29, 25, 21, 17, 13, 9, 5, 1,
-                        61, 57, 53, 49, 45, 41, 37, 33, 29, 25, 21, 17, 13, 9, 5, 1,
-                        61, 57, 53, 49, 45, 41, 37, 33, 29, 25, 21, 17, 13, 9, 5, 1,
-                    );
-                    let shuffle_b = _mm512_set_epi8(
-                        62, 58, 54, 50, 46, 42, 38, 34, 30, 26, 22, 18, 14, 10, 6, 2,
-                        62, 58, 54, 50, 46, 42, 38, 34, 30, 26, 22, 18, 14, 10, 6, 2,
-                        62, 58, 54, 50, 46, 42, 38, 34, 30, 26, 22, 18, 14, 10, 6, 2,
-                        62, 58, 54, 50, 46, 42, 38, 34, 30, 26, 22, 18, 14, 10, 6, 2,
-                    );
 
                     let sub_r = _mm512_shuffle_epi8(sub_pixels, shuffle_r);
                     let sub_g = _mm512_shuffle_epi8(sub_pixels, shuffle_g);
@@ -165,6 +167,8 @@ pub(crate) unsafe fn perform_detailed_match_avx2(
     let ignore_color_r = _mm256_set1_epi8(params.ignore_r as i8);
     let ignore_color_g = _mm256_set1_epi8(params.ignore_g as i8);
     let ignore_color_b = _mm256_set1_epi8(params.ignore_b as i8);
+    // 循环不变量：单通道字节掩码，提到候选循环外构造一次。
+    let mask_ff = _mm256_set1_epi32(0x000000FF);
 
     let mut matched_pixels = 0usize;
     let mut total_checked_pixels = 0usize;
@@ -197,13 +201,13 @@ pub(crate) unsafe fn perform_detailed_match_avx2(
                     let par_pixels =
                         _mm256_loadu_si256(numbers1.as_ptr().add(par_offset) as *const __m256i);
 
-                    let sub_r = _mm256_and_si256(sub_pixels, _mm256_set1_epi32(0x000000FF));
-                    let sub_g = _mm256_and_si256(_mm256_srli_epi32(sub_pixels, 8), _mm256_set1_epi32(0x000000FF));
-                    let sub_b = _mm256_and_si256(_mm256_srli_epi32(sub_pixels, 16), _mm256_set1_epi32(0x000000FF));
+                    let sub_r = _mm256_and_si256(sub_pixels, mask_ff);
+                    let sub_g = _mm256_and_si256(_mm256_srli_epi32(sub_pixels, 8), mask_ff);
+                    let sub_b = _mm256_and_si256(_mm256_srli_epi32(sub_pixels, 16), mask_ff);
 
-                    let par_r = _mm256_and_si256(par_pixels, _mm256_set1_epi32(0x000000FF));
-                    let par_g = _mm256_and_si256(_mm256_srli_epi32(par_pixels, 8), _mm256_set1_epi32(0x000000FF));
-                    let par_b = _mm256_and_si256(_mm256_srli_epi32(par_pixels, 16), _mm256_set1_epi32(0x000000FF));
+                    let par_r = _mm256_and_si256(par_pixels, mask_ff);
+                    let par_g = _mm256_and_si256(_mm256_srli_epi32(par_pixels, 8), mask_ff);
+                    let par_b = _mm256_and_si256(_mm256_srli_epi32(par_pixels, 16), mask_ff);
 
                     let ignore_mask_r = _mm256_cmpeq_epi8(par_r, ignore_color_r);
                     let ignore_mask_g = _mm256_cmpeq_epi8(par_g, ignore_color_g);
