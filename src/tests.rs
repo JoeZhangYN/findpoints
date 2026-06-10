@@ -282,6 +282,7 @@ fn tolerance_sub_larger_than_par_returns_not_found() {
 fn tolerance_simd_matches_scalar() {
     // 容差三档（标量/AVX2/AVX512）对每个候选点逐结果对拍。
     use crate::image::ImagePair;
+    use crate::kernel::color::IgnoreColor;
     use crate::kernel::tolerance::{
         perform_detailed_match_tolerance_avx2, perform_detailed_match_tolerance_avx512,
         perform_detailed_match_tolerance_standard, ToleranceParams,
@@ -320,7 +321,7 @@ fn tolerance_simd_matches_scalar() {
 
         for tol in [0i32, 8, 32, 128, 255] {
             let tp = ToleranceParams {
-                ignore_r: 200, ignore_g: 200, ignore_b: 200,
+                ignore: IgnoreColor { r: 200, g: 200, b: 200 },
                 tolerance: tol,
                 first_pixel_rgb: (sub[0], sub[1], sub[2]),
                 min_match_pixels: (sub_w as usize * sub_h as usize) as f64 * 0.5,
@@ -606,6 +607,50 @@ mod proptests {
         }
 
         #[test]
+        fn prop_f4_finds_embedded_highentropy(
+            par_w in 18u32..=40,
+            par_h in 6u32..=16,
+            sub_w in 2u32..=18,   // 跨 16：触发 AVX512 满批 + 尾部两条路径
+            sub_h in 2u32..=5,
+            seed in 1u32..=1_000_000,
+            ox_frac in 0u32..=100_000,
+            oy_frac in 0u32..=100_000,
+        ) {
+            prop_assume!(sub_w < par_w && sub_h < par_h);
+
+            fn noise(n: usize, mut s: u32) -> Vec<u8> {
+                let mut v = Vec::with_capacity(n);
+                for _ in 0..n {
+                    s = s.wrapping_mul(1664525).wrapping_add(1013904223);
+                    v.push((s >> 24) as u8);
+                }
+                v
+            }
+
+            // 高熵噪声 sub；首像素强制为非 ignore 色，保证锚点不被首像素剔除误杀。
+            let mut sub = noise((sub_w * sub_h * 4) as usize, seed);
+            sub[0] = 200; sub[1] = 150; sub[2] = 100;
+
+            let ox = ox_frac % (par_w - sub_w + 1);
+            let oy = oy_frac % (par_h - sub_h + 1);
+
+            // par 用不同 seed 噪声打底，再嵌入 sub → 唯一匹配（高熵下无意外二次命中）。
+            let base = noise((par_w * par_h * 4) as usize, seed ^ 0x5A5A_5A5A);
+            let par = embed_image_into(base, par_w, &sub, sub_w, sub_h, ox, oy);
+
+            unsafe {
+                let t = FindBytes(
+                    par.as_ptr(), par.len(), Tuple { x: par_w, y: par_h },
+                    sub.as_ptr(), sub.len(), Tuple { x: sub_w, y: sub_h },
+                    1.0, 0, 0, 0,
+                );
+                // F4 预筛不得漏掉嵌入匹配，且坐标精确。
+                prop_assert_eq!(t.x, ox);
+                prop_assert_eq!(t.y, oy);
+            }
+        }
+
+        #[test]
         fn prop_find_all_respects_min_distance(
             min_dist in 1i32..=8,
         ) {
@@ -632,6 +677,335 @@ mod proptests {
                         let dx = (points[a].x as i32 - points[b].x as i32).abs();
                         let dy = (points[a].y as i32 - points[b].y as i32).abs();
                         prop_assert!(dx >= min_dist || dy >= min_dist);
+                    }
+                }
+            }
+        }
+    }
+
+    // 业务不变量反退化：F4 优化后检测率（recall）与精度（无假阳）必须与
+    // 标量暴力参考逐输入一致。256 例覆盖 高/低熵 × match_rate<1 × ignore × sub_w 跨 16。
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(256))]
+
+        #[test]
+        fn prop_f4_detection_no_regression_vs_bruteforce(
+            seed in 1u32..=2_000_000,
+            par_w in 16u32..=44,
+            par_h in 5u32..=14,
+            sub_w in 1u32..=20,   // 跨 16：满批 + 尾部
+            sub_h in 1u32..=4,
+            mask_idx in 0usize..4,
+            rate_pct in 50u32..=100,
+            do_embed in any::<bool>(),
+        ) {
+            prop_assume!(sub_w < par_w && sub_h < par_h);
+            use crate::image::ImagePair;
+            use crate::kernel::exact::perform_detailed_match_standard;
+
+            fn noise(n: usize, mut s: u32, mask: u8) -> Vec<u8> {
+                let mut v = Vec::with_capacity(n);
+                for _ in 0..n {
+                    s = s.wrapping_mul(1664525).wrapping_add(1013904223);
+                    v.push(((s >> 24) as u8) & mask);
+                }
+                v
+            }
+
+            let mask = [0xFFu8, 0x80, 0xC0, 0xE0][mask_idx];
+            let sub = noise((sub_w * sub_h * 4) as usize, seed, mask);
+            let mut par = noise((par_w * par_h * 4) as usize, seed ^ 0x5A5A_5A5A, mask);
+            // ignore 取调色板内一色，主动覆盖 ignore 命中分支。
+            let (ig_r, ig_g, ig_b) = (128u8 & mask, 128u8 & mask, 128u8 & mask);
+            if do_embed {
+                let ox = seed % (par_w - sub_w + 1);
+                let oy = (seed >> 8) % (par_h - sub_h + 1);
+                par = embed_image_into(par, par_w, &sub, sub_w, sub_h, ox, oy);
+            }
+            let rate = rate_pct as f64 / 100.0;
+
+            unsafe {
+                let imgs = ImagePair::from_raw(
+                    par.as_ptr(), par.len(), Tuple { x: par_w, y: par_h },
+                    sub.as_ptr(), sub.len(), Tuple { x: sub_w, y: sub_h },
+                )
+                .expect("有效图像对");
+                let params = imgs.build_match_params(rate, crate::kernel::color::IgnoreColor { r: ig_r, g: ig_g, b: ig_b });
+
+                // 参考：标量内核暴力扫描，是否存在任一匹配。
+                let mut reference_found = false;
+                'outer: for j in 0..=(par_h - sub_h) {
+                    for i in 0..=(par_w - sub_w) {
+                        if perform_detailed_match_standard(&imgs, i, j, &params) {
+                            reference_found = true;
+                            break 'outer;
+                        }
+                    }
+                }
+
+                let t = FindBytes(
+                    par.as_ptr(), par.len(), Tuple { x: par_w, y: par_h },
+                    sub.as_ptr(), sub.len(), Tuple { x: sub_w, y: sub_h },
+                    rate, ig_r, ig_g, ig_b,
+                );
+                let f4_found = !is_not_found(t);
+
+                // 检测率不变：参考找到 ⟺ F4 找到。
+                prop_assert_eq!(
+                    reference_found, f4_found,
+                    "检测结果不一致 seed={} embed={} rate={}", seed, do_embed, rate
+                );
+                // 无假阳：F4 返回坐标必为真匹配。
+                if f4_found {
+                    prop_assert!(
+                        perform_detailed_match_standard(&imgs, t.x, t.y, &params),
+                        "F4 返回非匹配坐标 ({},{})", t.x, t.y
+                    );
+                }
+            }
+        }
+
+        // find_all 多点路径检测完整性：early_exit=false + min_distance=0 时，
+        // 结果集（顺序 + 坐标）必须逐元素等于标量暴力参考 → 无漏检 / 无假阳 / 无乱序。
+        #[test]
+        fn prop_f4_findall_complete_vs_bruteforce(
+            seed in 1u32..=2_000_000,
+            par_w in 16u32..=40,
+            par_h in 5u32..=14,
+            sub_w in 1u32..=18,
+            sub_h in 1u32..=4,
+            mask_idx in 0usize..4,
+            rate_pct in 60u32..=100,
+        ) {
+            prop_assume!(sub_w < par_w && sub_h < par_h);
+            use crate::image::ImagePair;
+            use crate::kernel::exact::perform_detailed_match_standard;
+
+            fn noise(n: usize, mut s: u32, mask: u8) -> Vec<u8> {
+                let mut v = Vec::with_capacity(n);
+                for _ in 0..n {
+                    s = s.wrapping_mul(1664525).wrapping_add(1013904223);
+                    v.push(((s >> 24) as u8) & mask);
+                }
+                v
+            }
+
+            let mask = [0xFFu8, 0x80, 0xC0, 0xE0][mask_idx];
+            let sub = noise((sub_w * sub_h * 4) as usize, seed, mask);
+            let par = noise((par_w * par_h * 4) as usize, seed ^ 0x3C3C_3C3C, mask);
+            let (ig_r, ig_g, ig_b) = (128u8 & mask, 128u8 & mask, 128u8 & mask);
+            let rate = rate_pct as f64 / 100.0;
+
+            unsafe {
+                let imgs = ImagePair::from_raw(
+                    par.as_ptr(), par.len(), Tuple { x: par_w, y: par_h },
+                    sub.as_ptr(), sub.len(), Tuple { x: sub_w, y: sub_h },
+                )
+                .expect("有效图像对");
+                let params = imgs.build_match_params(rate, crate::kernel::color::IgnoreColor { r: ig_r, g: ig_g, b: ig_b });
+
+                // 参考：标量暴力，按 (y, x) 升序收集全部匹配。
+                let mut reference: Vec<Tuple> = Vec::new();
+                for j in 0..=(par_h - sub_h) {
+                    for i in 0..=(par_w - sub_w) {
+                        if perform_detailed_match_standard(&imgs, i, j, &params) {
+                            reference.push(Tuple { x: i, y: j });
+                        }
+                    }
+                }
+
+                let region = Region { x: 0, y: 0, width: par_w, height: par_h };
+                let cfg = FindAllConfig {
+                    max_results: reference.len() as i32 + 10,
+                    min_distance: 0,
+                    early_exit: false,
+                };
+                let results = FindAllBytesInRegion(
+                    par.as_ptr(), par.len(), Tuple { x: par_w, y: par_h },
+                    sub.as_ptr(), sub.len(), Tuple { x: sub_w, y: sub_h },
+                    region, rate, ig_r, ig_g, ig_b, cfg,
+                );
+                let got = std::slice::from_raw_parts(results.points, results.count as usize).to_vec();
+                FreeMultipleResults(results);
+
+                prop_assert_eq!(
+                    got.len(), reference.len(),
+                    "find_all 匹配数 != 暴力参考 seed={} rate={}", seed, rate
+                );
+                for (a, b) in got.iter().zip(&reference) {
+                    prop_assert!(
+                        a.x == b.x && a.y == b.y,
+                        "find_all 结果偏离参考: {:?} vs {:?}", a, b
+                    );
+                }
+            }
+        }
+
+        // 容差路径 F4 预筛检测率反退化：与标量容差暴力参考逐输入一致（含 tol、match_rate<1）。
+        #[test]
+        fn prop_f4_tolerance_detection_no_regression(
+            seed in 1u32..=2_000_000,
+            par_w in 16u32..=40,
+            par_h in 5u32..=14,
+            sub_w in 1u32..=18,
+            sub_h in 1u32..=4,
+            mask_idx in 0usize..4,
+            rate_pct in 50u32..=100,
+            tol in 0u32..=64,
+            do_embed in any::<bool>(),
+        ) {
+            prop_assume!(sub_w < par_w && sub_h < par_h);
+            use crate::image::ImagePair;
+            use crate::kernel::color::IgnoreColor;
+            use crate::kernel::tolerance::{
+                perform_detailed_match_tolerance_standard, ToleranceParams,
+            };
+
+            fn noise(n: usize, mut s: u32, mask: u8) -> Vec<u8> {
+                let mut v = Vec::with_capacity(n);
+                for _ in 0..n {
+                    s = s.wrapping_mul(1664525).wrapping_add(1013904223);
+                    v.push(((s >> 24) as u8) & mask);
+                }
+                v
+            }
+
+            let mask = [0xFFu8, 0x80, 0xC0, 0xE0][mask_idx];
+            let sub = noise((sub_w * sub_h * 4) as usize, seed, mask);
+            let mut par = noise((par_w * par_h * 4) as usize, seed ^ 0x2D2D_2D2D, mask);
+            let (ig_r, ig_g, ig_b) = (200u8 & mask, 200u8 & mask, 200u8 & mask);
+            if do_embed {
+                let ox = seed % (par_w - sub_w + 1);
+                let oy = (seed >> 8) % (par_h - sub_h + 1);
+                par = embed_image_into(par, par_w, &sub, sub_w, sub_h, ox, oy);
+            }
+            let rate = rate_pct as f64 / 100.0;
+
+            unsafe {
+                let imgs = ImagePair::from_raw(
+                    par.as_ptr(), par.len(), Tuple { x: par_w, y: par_h },
+                    sub.as_ptr(), sub.len(), Tuple { x: sub_w, y: sub_h },
+                )
+                .expect("有效图像对");
+                // 与 search.rs 容差分支构造的 ToleranceParams 完全一致。
+                let tp = ToleranceParams {
+                    ignore: IgnoreColor { r: ig_r, g: ig_g, b: ig_b },
+                    tolerance: tol as i32,
+                    first_pixel_rgb: (sub[0], sub[1], sub[2]),
+                    min_match_pixels: (sub_w as usize * sub_h as usize) as f64 * rate,
+                };
+
+                let mut reference_found = false;
+                'outer: for j in 0..=(par_h - sub_h) {
+                    for i in 0..=(par_w - sub_w) {
+                        if perform_detailed_match_tolerance_standard(&imgs, i, j, &tp) {
+                            reference_found = true;
+                            break 'outer;
+                        }
+                    }
+                }
+
+                let t = FindBytesWithTolerance(
+                    par.as_ptr(), par.len(), Tuple { x: par_w, y: par_h },
+                    sub.as_ptr(), sub.len(), Tuple { x: sub_w, y: sub_h },
+                    rate, ig_r, ig_g, ig_b, tol as u8,
+                );
+                let found = !is_not_found(t);
+
+                prop_assert_eq!(
+                    reference_found, found,
+                    "容差检测不一致 seed={} tol={} rate={}", seed, tol, rate
+                );
+                if found {
+                    prop_assert!(
+                        perform_detailed_match_tolerance_standard(&imgs, t.x, t.y, &tp),
+                        "容差 F4 返回非匹配坐标 ({},{})", t.x, t.y
+                    );
+                }
+            }
+        }
+
+        // FindManyBytes 融合 vs N 次单 FindBytesInRegion：逐槽检测率一致 + 命中坐标必为真匹配。
+        #[test]
+        fn prop_findmany_matches_single_findinregion(
+            seed in 1u32..=2_000_000,
+            par_w in 16u32..=40,
+            par_h in 6u32..=16,
+            n_subs in 1usize..=6,
+            sub_w in 2u32..=12,
+            sub_h in 2u32..=4,
+            mask_idx in 0usize..4,
+            rate_pct in 60u32..=100,
+        ) {
+            prop_assume!(sub_w < par_w && sub_h < par_h);
+            use crate::image::ImagePair;
+            use crate::kernel::exact::perform_detailed_match_standard;
+
+            fn noise(n: usize, mut s: u32, mask: u8) -> Vec<u8> {
+                let mut v = Vec::with_capacity(n);
+                for _ in 0..n {
+                    s = s.wrapping_mul(1664525).wrapping_add(1013904223);
+                    v.push(((s >> 24) as u8) & mask);
+                }
+                v
+            }
+
+            let mask = [0xFFu8, 0x80, 0xC0, 0xE0][mask_idx];
+            // 每个子图首像素强制 (200,150,100)：低熵 palette 产生不了 → 锚点唯一,匹配确定.
+            let mut subs_data: Vec<Vec<u8>> = Vec::with_capacity(n_subs);
+            for k in 0..n_subs {
+                let mut s = noise((sub_w * sub_h * 4) as usize, seed.wrapping_add(k as u32 * 7 + 1), mask);
+                s[0] = 200; s[1] = 150; s[2] = 100;
+                subs_data.push(s);
+            }
+
+            // 偶数 index 子图嵌入 par（部分命中、部分 miss）。
+            let mut par = noise((par_w * par_h * 4) as usize, seed ^ 0x1111_1111, mask);
+            for k in (0..n_subs).step_by(2) {
+                let ox = seed.wrapping_add(k as u32) % (par_w - sub_w + 1);
+                let oy = (seed >> 4).wrapping_add(k as u32) % (par_h - sub_h + 1);
+                par = embed_image_into(par, par_w, &subs_data[k], sub_w, sub_h, ox, oy);
+            }
+
+            let region = Region { x: 0, y: 0, width: par_w, height: par_h };
+            let (ig_r, ig_g, ig_b) = (0u8, 0, 0);
+            let rate = rate_pct as f64 / 100.0;
+
+            unsafe {
+                let sub_refs: Vec<SubImageRef> = subs_data
+                    .iter()
+                    .map(|s| SubImageRef { ptr: s.as_ptr(), len: s.len(), width: sub_w, height: sub_h })
+                    .collect();
+                let mut out = vec![Tuple::NOT_FOUND; n_subs];
+                FindManyBytesInRegion(
+                    par.as_ptr(), par.len(), Tuple { x: par_w, y: par_h },
+                    sub_refs.as_ptr(), n_subs, region, rate, ig_r, ig_g, ig_b,
+                    out.as_mut_ptr(),
+                );
+
+                for k in 0..n_subs {
+                    let single = FindBytesInRegion(
+                        par.as_ptr(), par.len(), Tuple { x: par_w, y: par_h },
+                        subs_data[k].as_ptr(), subs_data[k].len(), Tuple { x: sub_w, y: sub_h },
+                        region, rate, ig_r, ig_g, ig_b,
+                    );
+                    let single_found = !is_not_found(single);
+                    let many_found = !is_not_found(out[k]);
+                    prop_assert_eq!(
+                        single_found, many_found,
+                        "slot {} 检测不一致 seed={}", k, seed
+                    );
+                    if many_found {
+                        let imgs = ImagePair::from_raw(
+                            par.as_ptr(), par.len(), Tuple { x: par_w, y: par_h },
+                            subs_data[k].as_ptr(), subs_data[k].len(), Tuple { x: sub_w, y: sub_h },
+                        )
+                        .expect("有效图像对");
+                        let params = imgs.build_match_params(rate, crate::kernel::color::IgnoreColor { r: ig_r, g: ig_g, b: ig_b });
+                        prop_assert!(
+                            perform_detailed_match_standard(&imgs, out[k].x, out[k].y, &params),
+                            "slot {} FindMany 返回非匹配坐标", k
+                        );
                     }
                 }
             }

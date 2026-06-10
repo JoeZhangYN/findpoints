@@ -52,3 +52,14 @@ pub struct FindAllConfig {
     pub min_distance: i32,
     pub early_exit: bool,
 }
+
+/// 批量查找的单个子图引用（指向调用方拥有的只读像素内存）。
+/// `FindManyBytesInRegion` 接受其数组，一次调用查多模板。
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct SubImageRef {
+    pub ptr: *const u8,
+    pub len: usize,
+    pub width: u32,
+    pub height: u32,
+}

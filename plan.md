@@ -224,3 +224,66 @@ Phase 3 额外：`cargo bench`。
 实际效果。两阶段仅在 `sub[0]` 恰为常见色（first-pixel 失效）时才可能有利，
 而那种情况的正确解法是改进 SIMD 内核的内联锚点选择，而非外挂 Pass；但选稀有
 锚点必须预扫主图，开销 ≥ 暴力本身——构成死结。故 Phase 3 算法重构部分否决。
+
+---
+
+## 增补优化 round（2026-06-09 实测，机器 AMD Ryzen 9 9950X3D / Zen5 AVX-512）
+
+> 方法论：科学调试——先建基线 + 线程扫描诊断瓶颈类型，再逐假设实测；性能主张
+> 一律过 criterion，不凭直觉（Phase 3 翻车的延续）。**ABI 全程不变**（`ffi.rs` /
+> `types.rs` 零改动，dumpbin 导出表 8 符号一致），C# 侧零源码修改。
+
+### 诊断结论（推翻初判）
+
+线程扫描实测 `find_bytes_miss`：单线程 1513 µs（1.27 GB/s，远低于 DDR5 带宽）
+= **纯计算 bound**；1→4 线程近线性。即「scan 主导」场景的瓶颈是**每候选一次
+非内联 `#[target_feature]` 调用 + 标量首像素读**，不是 SIMD 算力。
+
+低熵（detailed 频繁触发）A/B：精确内核（逐通道 shuffle）反比整像素容差内核
+**快 3.2×**——因精确内核有早退剪枝、容差内核没有。**故初版 F1（重写精确内核为
+整像素）证伪撤销**（会丢掉正在起作用的剪枝结构）。
+
+### 落地两项
+
+| 项 | 内容 | commit |
+|---|---|---|
+| **F3 容差早退剪枝** | `kernel/tolerance.rs` 三档加 `matched+remaining<min→return false`（对齐精确内核），detailed 频繁场景 ~3.4–4.8× | — |
+| **F4 内联 SIMD first-pixel 预筛** | 行内一次比 16(AVX512)/8(AVX2) 个候选出命中 mask，只对置位 bit 调 detailed；铺到 `find_bytes`(精确单点) + `find_all`(collect 变体) + 容差路径(范围比对预筛)。**拆桥删** `dispatch_detailed_match` / `perform_detailed_match_tolerance` 旧逐候选 dispatcher | — |
+
+### 实测加速（原 Phase 2 基线 → F3+F4，T=16 / 峰值 T=1）
+
+| 路径 | T=16 | 峰值 T=1 |
+|---|---|---|
+| find_bytes_miss | 152→26.7 µs（5.7×） | 1513→27 µs（**56×**） |
+| find_bytes_hit | 101→17.1 µs（5.9×） | — |
+| find_tolerance_hit | 88.6→16.5 µs（5.4×） | — |
+| find_all | 145→27.2 µs（5.3×） | — |
+| lowentropy_exact（实战域） | 375→103 µs（3.6×） | — |
+| lowentropy_tolerance（实战域） | 1510→67 µs（**22×**） | 13.7ms→568 µs（24×） |
+
+### 业务能力反退化验证（检测率）
+
+形式论证：F4 预筛 mask 与 detailed 内核首行的 first-pixel 剔除**逐位等价**，
+masked-out 候选正是 detailed 第一行就 reject 的——纯短路，不可能漏检/误报。
+实测：3 条差分 proptest 各 256 例，把 F4 路径逐输入对**标量暴力参考**（精确单点
+recall+precision / find_all 结果集逐元素 / 容差含 tol·rate<1）——全过。
+`cargo test` 35/35，clippy 门控 0 error。附带补上原缺失的「精确/容差 SIMD 三档
+vs 标量」对拍覆盖。
+
+### 对 Phase 3 否决记录的修正
+
+Phase 3 否决的是**外挂两遍预扫**方案；F4 走的正是该记录点名的「正确解法=改进
+SIMD 内核的**内联**锚点选择」，并实测成功（scan 主导场景 56×）。故「构成死结」
+的结论**仅对外挂 Pass 成立，对内联预筛不成立**——内联预筛把首像素剔除批量化、
+不引入预扫固定开销，是 Phase 3 死结的正解。
+
+### 部署
+
+C# 源码零改动。需 `cargo build --release` 后将 `target/release/findpoints.dll`
+拷至 `Dota2Simulator/Dota2Simulator/Infrastructure/Native/Libs/findpoints.dll`
+（`CopyToOutputDirectory=Always`），重建 Dota2Simulator 即生效。
+
+### 剩余未做（性价比低）
+
+- F5：`find_all` 的 `min_distance` 去重 O(n²)，仅稠密匹配+去重场景值得。
+- F6：`color_equal_simd` 单像素 SSE 大概率比标量慢，边角简化。

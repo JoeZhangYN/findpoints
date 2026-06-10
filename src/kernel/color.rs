@@ -1,8 +1,34 @@
-//! 单像素颜色比较内核（SSE + 标量）。
+//! 单像素颜色比较内核（SSE + 标量），以及忽略色值对象。
 
 use std::arch::x86_64::*;
 
 use crate::types::Rgba;
+
+/// 匹配时整体跳过的忽略色（chroma-key 透明占位色）。
+///
+/// 业务硬约束的单一判定点：父图像素 RGB 等于该色 ⟺ 该像素不参与匹配统计。
+/// `FindBytesOptions` / `MatchParams` / `ToleranceParams` 共享本类型；
+/// 标量判定走 `matches`，SIMD 广播走 `packed_rgb_i32`，调用侧不得手写逐字段比较。
+#[derive(Copy, Clone)]
+pub(crate) struct IgnoreColor {
+    pub(crate) r: u8,
+    pub(crate) g: u8,
+    pub(crate) b: u8,
+}
+
+impl IgnoreColor {
+    /// 像素 RGB 与忽略色逐通道相等。
+    #[inline(always)]
+    pub(crate) fn matches(self, r: u8, g: u8, b: u8) -> bool {
+        r == self.r && g == self.g && b == self.b
+    }
+
+    /// 按 RGBA 像素内存排布打包成 i32（A 置 0），供 SIMD `set1_epi32` 广播。
+    #[inline(always)]
+    pub(crate) fn packed_rgb_i32(self) -> i32 {
+        self.r as i32 | ((self.g as i32) << 8) | ((self.b as i32) << 16)
+    }
+}
 
 /// # Safety
 /// 调用方必须保证 `a` / `b` 指向有效的 `Rgba`。

@@ -28,9 +28,9 @@ pub(crate) unsafe fn perform_detailed_match_avx512(
         return false;
     }
 
-    let ignore_color_r = _mm512_set1_epi8(params.ignore_r as i8);
-    let ignore_color_g = _mm512_set1_epi8(params.ignore_g as i8);
-    let ignore_color_b = _mm512_set1_epi8(params.ignore_b as i8);
+    let ignore_color_r = _mm512_set1_epi8(params.ignore.r as i8);
+    let ignore_color_g = _mm512_set1_epi8(params.ignore.g as i8);
+    let ignore_color_b = _mm512_set1_epi8(params.ignore.b as i8);
 
     // 循环不变量：RGBA 交错 → 单通道聚拢的 shuffle 控制向量。
     // 提到候选循环外构造一次（旧代码在四层循环最内层重建）。
@@ -120,7 +120,7 @@ pub(crate) unsafe fn perform_detailed_match_avx512(
                     let par_g = *numbers1.get_unchecked(par_offset + 1);
                     let par_b = *numbers1.get_unchecked(par_offset + 2);
 
-                    if par_r == params.ignore_r && par_g == params.ignore_g && par_b == params.ignore_b {
+                    if params.ignore.matches(par_r, par_g, par_b) {
                         continue;
                     }
                     total_checked_pixels += 1;
@@ -139,6 +139,209 @@ pub(crate) unsafe fn perform_detailed_match_avx512(
     }
 
     finalize_match(matched_pixels, total_checked_pixels, params)
+}
+
+// ========== F4：行内 SIMD first-pixel 预筛扫描 ==========
+//
+// 当前 `find_bytes_core` 对每个候选 (i,j) 调一次 `#[target_feature]` 的 detailed
+// 内核——跨 target_feature 边界不内联，每候选都付一次非内联调用 + 标量首像素读。
+// 噪声/高熵场景下绝大多数候选首像素即失败，这层调用开销是单线程扫描的主成本。
+//
+// 预筛把整行候选按 16(AVX512)/8(AVX2) 批量比对锚点色：一条 SIMD 出候选位 mask，
+// 只对置位 bit 调 detailed 内核（同 target_feature → 可内联）。返回该行第一个匹配 x。
+// i0..=i1 为合法候选 x 区间（含端点），由调用方保证 i1 <= par_x - sub_x。
+
+// --- SIMD first-pixel 命中位 mask helper（与 `first_pixel_fast_check` 逐位等价）---
+// 抽出唯一的 SIMD mask 逻辑，供 first/collect 两种行扫描复用（应抽尽抽：避免 6 处拷贝）。
+// 锚点/ignore 已按 RGBA(A=0) 广播；返回每候选 1 bit（1=首像素命中且非 ignore）。
+
+/// # Safety
+/// `ptr` 起始的 8 像素(32B)须在 `numbers1` 边界内。
+#[target_feature(enable = "avx2")]
+unsafe fn first_pixel_mask_avx2(
+    ptr: *const u8, anchor_pat: __m256i, ignore_pat: __m256i, rgb_mask: __m256i,
+) -> u32 {
+    let v = _mm256_loadu_si256(ptr as *const __m256i);
+    let par_rgb = _mm256_and_si256(v, rgb_mask);
+    let anchor_eq = _mm256_cmpeq_epi32(par_rgb, anchor_pat);
+    let ignore_eq = _mm256_cmpeq_epi32(par_rgb, ignore_pat);
+    let anchor_bits = _mm256_movemask_ps(_mm256_castsi256_ps(anchor_eq)) as u32;
+    let ignore_bits = _mm256_movemask_ps(_mm256_castsi256_ps(ignore_eq)) as u32;
+    anchor_bits & !ignore_bits & 0xFF
+}
+
+/// # Safety
+/// `ptr` 起始的 16 像素(64B)须在 `numbers1` 边界内。
+#[target_feature(enable = "avx512f", enable = "avx512bw")]
+unsafe fn first_pixel_mask_avx512(
+    ptr: *const u8, anchor_pat: __m512i, ignore_pat: __m512i, rgb_mask: __m512i,
+) -> u16 {
+    let v = _mm512_loadu_si512(ptr as *const __m512i);
+    let par_rgb = _mm512_and_si512(v, rgb_mask);
+    let anchor_eq = _mm512_cmpeq_epi32_mask(par_rgb, anchor_pat);
+    let ignore_eq = _mm512_cmpeq_epi32_mask(par_rgb, ignore_pat);
+    anchor_eq & !ignore_eq
+}
+
+#[inline(always)]
+fn anchor_pat_i32(params: &MatchParams) -> i32 {
+    params.first_pixel_r as i32
+        | ((params.first_pixel_g as i32) << 8)
+        | ((params.first_pixel_b as i32) << 16)
+}
+
+// --- 单点：返回行内第一个匹配 x ---
+
+/// 标量回退：无 AVX2/AVX512 时逐候选。
+///
+/// # Safety
+/// 见 `perform_detailed_match_standard`。
+pub(crate) unsafe fn scan_row_first_scalar(
+    imgs: &ImagePair, j: u32, i0: u32, i1: u32, params: &MatchParams,
+) -> Option<u32> {
+    (i0..=i1).find(|&i| perform_detailed_match_standard(imgs, i, j, params))
+}
+
+/// # Safety
+/// 见 `perform_detailed_match_avx2`。
+#[target_feature(enable = "avx2")]
+pub(crate) unsafe fn scan_row_first_avx2(
+    imgs: &ImagePair, j: u32, i0: u32, i1: u32, params: &MatchParams,
+) -> Option<u32> {
+    let base = imgs.numbers1.as_ptr().add((j * imgs.tup1.x * 4) as usize);
+    let rgb_mask = _mm256_set1_epi32(0x00FFFFFF);
+    let anchor_pat = _mm256_set1_epi32(anchor_pat_i32(params));
+    let ignore_pat = _mm256_set1_epi32(params.ignore.packed_rgb_i32());
+
+    let mut i = i0;
+    while i + 8 <= i1 + 1 {
+        let mut mask = first_pixel_mask_avx2(base.add((i as usize) * 4), anchor_pat, ignore_pat, rgb_mask);
+        while mask != 0 {
+            let ci = i + mask.trailing_zeros();
+            if perform_detailed_match_avx2(imgs, ci, j, params) {
+                return Some(ci);
+            }
+            mask &= mask - 1;
+        }
+        i += 8;
+    }
+    while i <= i1 {
+        if perform_detailed_match_avx2(imgs, i, j, params) {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+/// # Safety
+/// 见 `perform_detailed_match_avx512`。
+#[target_feature(enable = "avx512f", enable = "avx512bw")]
+pub(crate) unsafe fn scan_row_first_avx512(
+    imgs: &ImagePair, j: u32, i0: u32, i1: u32, params: &MatchParams,
+) -> Option<u32> {
+    let base = imgs.numbers1.as_ptr().add((j * imgs.tup1.x * 4) as usize);
+    let rgb_mask = _mm512_set1_epi32(0x00FFFFFF);
+    let anchor_pat = _mm512_set1_epi32(anchor_pat_i32(params));
+    let ignore_pat = _mm512_set1_epi32(params.ignore.packed_rgb_i32());
+
+    let mut i = i0;
+    while i + 16 <= i1 + 1 {
+        let mut mask = first_pixel_mask_avx512(base.add((i as usize) * 4), anchor_pat, ignore_pat, rgb_mask);
+        while mask != 0 {
+            let ci = i + mask.trailing_zeros();
+            if perform_detailed_match_avx512(imgs, ci, j, params) {
+                return Some(ci);
+            }
+            mask &= mask - 1;
+        }
+        i += 16;
+    }
+    while i <= i1 {
+        if perform_detailed_match_avx512(imgs, i, j, params) {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+// --- 多点：收集行内全部匹配 x（升序），供 find_all 使用 ---
+
+/// # Safety
+/// 见 `perform_detailed_match_standard`。
+pub(crate) unsafe fn scan_row_collect_scalar(
+    imgs: &ImagePair, j: u32, i0: u32, i1: u32, params: &MatchParams,
+) -> Vec<u32> {
+    (i0..=i1)
+        .filter(|&i| perform_detailed_match_standard(imgs, i, j, params))
+        .collect()
+}
+
+/// # Safety
+/// 见 `perform_detailed_match_avx2`。
+#[target_feature(enable = "avx2")]
+pub(crate) unsafe fn scan_row_collect_avx2(
+    imgs: &ImagePair, j: u32, i0: u32, i1: u32, params: &MatchParams,
+) -> Vec<u32> {
+    let base = imgs.numbers1.as_ptr().add((j * imgs.tup1.x * 4) as usize);
+    let rgb_mask = _mm256_set1_epi32(0x00FFFFFF);
+    let anchor_pat = _mm256_set1_epi32(anchor_pat_i32(params));
+    let ignore_pat = _mm256_set1_epi32(params.ignore.packed_rgb_i32());
+
+    let mut out = Vec::new();
+    let mut i = i0;
+    while i + 8 <= i1 + 1 {
+        let mut mask = first_pixel_mask_avx2(base.add((i as usize) * 4), anchor_pat, ignore_pat, rgb_mask);
+        while mask != 0 {
+            let ci = i + mask.trailing_zeros();
+            if perform_detailed_match_avx2(imgs, ci, j, params) {
+                out.push(ci);
+            }
+            mask &= mask - 1;
+        }
+        i += 8;
+    }
+    while i <= i1 {
+        if perform_detailed_match_avx2(imgs, i, j, params) {
+            out.push(i);
+        }
+        i += 1;
+    }
+    out
+}
+
+/// # Safety
+/// 见 `perform_detailed_match_avx512`。
+#[target_feature(enable = "avx512f", enable = "avx512bw")]
+pub(crate) unsafe fn scan_row_collect_avx512(
+    imgs: &ImagePair, j: u32, i0: u32, i1: u32, params: &MatchParams,
+) -> Vec<u32> {
+    let base = imgs.numbers1.as_ptr().add((j * imgs.tup1.x * 4) as usize);
+    let rgb_mask = _mm512_set1_epi32(0x00FFFFFF);
+    let anchor_pat = _mm512_set1_epi32(anchor_pat_i32(params));
+    let ignore_pat = _mm512_set1_epi32(params.ignore.packed_rgb_i32());
+
+    let mut out = Vec::new();
+    let mut i = i0;
+    while i + 16 <= i1 + 1 {
+        let mut mask = first_pixel_mask_avx512(base.add((i as usize) * 4), anchor_pat, ignore_pat, rgb_mask);
+        while mask != 0 {
+            let ci = i + mask.trailing_zeros();
+            if perform_detailed_match_avx512(imgs, ci, j, params) {
+                out.push(ci);
+            }
+            mask &= mask - 1;
+        }
+        i += 16;
+    }
+    while i <= i1 {
+        if perform_detailed_match_avx512(imgs, i, j, params) {
+            out.push(i);
+        }
+        i += 1;
+    }
+    out
 }
 
 // ========== AVX2 详细匹配 ==========
@@ -164,9 +367,9 @@ pub(crate) unsafe fn perform_detailed_match_avx2(
         return false;
     }
 
-    let ignore_color_r = _mm256_set1_epi8(params.ignore_r as i8);
-    let ignore_color_g = _mm256_set1_epi8(params.ignore_g as i8);
-    let ignore_color_b = _mm256_set1_epi8(params.ignore_b as i8);
+    let ignore_color_r = _mm256_set1_epi8(params.ignore.r as i8);
+    let ignore_color_g = _mm256_set1_epi8(params.ignore.g as i8);
+    let ignore_color_b = _mm256_set1_epi8(params.ignore.b as i8);
     // 循环不变量：单通道字节掩码，提到候选循环外构造一次。
     let mask_ff = _mm256_set1_epi32(0x000000FF);
 
@@ -245,7 +448,7 @@ pub(crate) unsafe fn perform_detailed_match_avx2(
                     let par_g = *numbers1.get_unchecked(par_offset + 1);
                     let par_b = *numbers1.get_unchecked(par_offset + 2);
 
-                    if par_r == params.ignore_r && par_g == params.ignore_g && par_b == params.ignore_b {
+                    if params.ignore.matches(par_r, par_g, par_b) {
                         continue;
                     }
                     total_checked_pixels += 1;
@@ -309,7 +512,7 @@ pub(crate) unsafe fn perform_detailed_match_standard(
             let par_g = *numbers1.get_unchecked(par_index + 1);
             let par_b = *numbers1.get_unchecked(par_index + 2);
 
-            if par_r == params.ignore_r && par_g == params.ignore_g && par_b == params.ignore_b {
+            if params.ignore.matches(par_r, par_g, par_b) {
                 continue;
             }
             total_checked_pixels += 1;

@@ -4,8 +4,8 @@
 
 use criterion::{black_box, criterion_group, criterion_main, Criterion};
 use findpoints::{
-    FindAllBytesInRegion, FindAllConfig, FindBytes, FindBytesWithTolerance, FreeMultipleResults,
-    Region, Tuple,
+    FindAllBytesInRegion, FindAllConfig, FindBytes, FindBytesInRegion, FindBytesWithTolerance,
+    FindManyBytesInRegion, FreeMultipleResults, Region, SubImageRef, Tuple,
 };
 
 /// LCG 伪随机图像（噪声背景，使锚点色稀有）。
@@ -16,6 +16,19 @@ fn pseudo(w: u32, h: u32, seed: u32) -> Vec<u8> {
     for _ in 0..n {
         s = s.wrapping_mul(1664525).wrapping_add(1013904223);
         v.push((s >> 24) as u8);
+    }
+    v
+}
+
+/// 低熵 LCG 图：每字节 `& mask` 量化到少量级别，使 sub[0] 锚点色高频出现，
+/// 从而让 first-pixel 检查频繁通过、detailed match 大量触发（测 detailed 内核成本）。
+fn pseudo_lowentropy(w: u32, h: u32, seed: u32, mask: u8) -> Vec<u8> {
+    let mut s = seed;
+    let n = (w * h * 4) as usize;
+    let mut v = Vec::with_capacity(n);
+    for _ in 0..n {
+        s = s.wrapping_mul(1664525).wrapping_add(1013904223);
+        v.push(((s >> 24) as u8) & mask);
     }
     v
 }
@@ -69,6 +82,33 @@ fn benches(c: &mut Criterion) {
         })
     });
 
+    // ===== 低熵背景：detailed match 大量触发，隔离 detailed 内核成本 =====
+    // mask 0x80 → 每通道 2 级 → 8 色 → sub[0] 锚点色约 1/8 候选命中 first-pixel。
+    // par/sub 不同 seed 且不 embed → 全 miss：first-pixel 命中后 detailed 必失败，
+    // 走精确内核「逐通道 shuffle/比较」全程；与容差路径同场景对比 = F1 直接证据。
+    let par_le = pseudo_lowentropy(pw, ph, 1, 0x80);
+    let sub_le = pseudo_lowentropy(sw, sh, 2, 0x80);
+
+    c.bench_function("find_bytes_lowentropy_miss_exact", |b| {
+        b.iter(|| unsafe {
+            FindBytes(
+                black_box(par_le.as_ptr()), par_le.len(), Tuple { x: pw, y: ph },
+                black_box(sub_le.as_ptr()), sub_le.len(), Tuple { x: sw, y: sh },
+                1.0, 255, 255, 255,
+            )
+        })
+    });
+
+    c.bench_function("find_bytes_lowentropy_miss_tolerance", |b| {
+        b.iter(|| unsafe {
+            FindBytesWithTolerance(
+                black_box(par_le.as_ptr()), par_le.len(), Tuple { x: pw, y: ph },
+                black_box(sub_le.as_ptr()), sub_le.len(), Tuple { x: sw, y: sh },
+                1.0, 255, 255, 255, 0,
+            )
+        })
+    });
+
     c.bench_function("find_all_800x600", |b| {
         let region = Region { x: 0, y: 0, width: pw, height: ph };
         let cfg = FindAllConfig { max_results: 64, min_distance: 0, early_exit: false };
@@ -79,6 +119,38 @@ fn benches(c: &mut Criterion) {
                 region, 1.0, 0, 0, 0, cfg,
             );
             FreeMultipleResults(r);
+        })
+    });
+
+    // ===== 批量融合：22 物品图标小区域，融合 1 调用 vs N×单查（量化 per-call 开销摊销）=====
+    let region_small = Region { x: 100, y: 80, width: 256, height: 128 };
+    let (isw, ish) = (44u32, 44u32);
+    let item_subs: Vec<Vec<u8>> = (0..22u32).map(|k| pseudo(isw, ish, 100 + k)).collect();
+    let item_refs: Vec<SubImageRef> = item_subs
+        .iter()
+        .map(|s| SubImageRef { ptr: s.as_ptr(), len: s.len(), width: isw, height: ish })
+        .collect();
+
+    c.bench_function("find_many_22tpl_fused", |b| {
+        let mut out = vec![Tuple { x: 0, y: 0 }; 22];
+        b.iter(|| unsafe {
+            FindManyBytesInRegion(
+                black_box(par.as_ptr()), par.len(), Tuple { x: pw, y: ph },
+                item_refs.as_ptr(), 22, region_small, 1.0, 0, 0, 0,
+                out.as_mut_ptr(),
+            );
+        })
+    });
+
+    c.bench_function("find_many_22tpl_loop", |b| {
+        b.iter(|| unsafe {
+            for s in &item_subs {
+                FindBytesInRegion(
+                    black_box(par.as_ptr()), par.len(), Tuple { x: pw, y: ph },
+                    s.as_ptr(), s.len(), Tuple { x: isw, y: ish },
+                    region_small, 1.0, 0, 0, 0,
+                );
+            }
         })
     });
 }

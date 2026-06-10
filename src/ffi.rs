@@ -9,9 +9,13 @@ use crate::cpu::CPU_FEATURES;
 use crate::image::ImagePair;
 use crate::kernel::color::{
     color_equal_rgb_simd, color_equal_rgb_standard, color_equal_simd, color_equal_standard,
+    IgnoreColor,
 };
-use crate::search::{empty_multiple_results, find_all_bytes_core, find_bytes_core, FindBytesOptions};
-use crate::types::{FindAllConfig, MultipleResults, Region, Rgba, Tuple};
+use crate::search::{
+    empty_multiple_results, find_all_bytes_core, find_bytes_core, find_many_bytes_core,
+    FindBytesOptions,
+};
+use crate::types::{FindAllConfig, MultipleResults, Region, Rgba, SubImageRef, Tuple};
 
 /// 统一的查找接口
 ///
@@ -35,7 +39,7 @@ pub unsafe extern "C" fn FindBytes(
         Err(_) => return Tuple::NOT_FOUND,
     };
     let opts = FindBytesOptions {
-        match_rate, ignore_r, ignore_g, ignore_b,
+        match_rate, ignore: IgnoreColor { r: ignore_r, g: ignore_g, b: ignore_b },
         tolerance: None, region: None,
     };
     find_bytes_core(&imgs, &opts)
@@ -64,7 +68,7 @@ pub unsafe extern "C" fn FindBytesWithTolerance(
         Err(_) => return Tuple::NOT_FOUND,
     };
     let opts = FindBytesOptions {
-        match_rate, ignore_r, ignore_g, ignore_b,
+        match_rate, ignore: IgnoreColor { r: ignore_r, g: ignore_g, b: ignore_b },
         tolerance: Some(tolerance), region: None,
     };
     find_bytes_core(&imgs, &opts)
@@ -93,7 +97,7 @@ pub unsafe extern "C" fn FindBytesInRegion(
         Err(_) => return Tuple::NOT_FOUND,
     };
     let opts = FindBytesOptions {
-        match_rate, ignore_r, ignore_g, ignore_b,
+        match_rate, ignore: IgnoreColor { r: ignore_r, g: ignore_g, b: ignore_b },
         tolerance: None, region: Some(region),
     };
     find_bytes_core(&imgs, &opts)
@@ -123,10 +127,59 @@ pub unsafe extern "C" fn FindAllBytesInRegion(
         Err(_) => return empty_multiple_results(),
     };
     let opts = FindBytesOptions {
-        match_rate, ignore_r, ignore_g, ignore_b,
+        match_rate, ignore: IgnoreColor { r: ignore_r, g: ignore_g, b: ignore_b },
         tolerance: None, region: Some(region),
     };
     find_all_bytes_core(&imgs, region, &opts, config)
+}
+
+/// 批量查找：在区域内对一组子图各查首命中（单趟融合，摊销 per-call 开销）。
+///
+/// # Safety
+/// 见 `FindBytes`。`subs` 指向 `sub_count` 个 `SubImageRef`（各自有效只读像素内存）；
+/// `out` 指向调用方分配的 `sub_count` 个 `Tuple`，本函数逐槽写命中坐标或 `NOT_FOUND`。
+#[no_mangle]
+pub unsafe extern "C" fn FindManyBytesInRegion(
+    n1: *const u8,
+    len1: usize,
+    tup1: Tuple,
+    subs: *const SubImageRef,
+    sub_count: usize,
+    region: Region,
+    match_rate: c_double,
+    ignore_r: u8,
+    ignore_g: u8,
+    ignore_b: u8,
+    out: *mut Tuple,
+) {
+    if out.is_null() || sub_count == 0 {
+        return;
+    }
+    let out_slice = std::slice::from_raw_parts_mut(out, sub_count);
+    if subs.is_null() {
+        for slot in out_slice.iter_mut() {
+            *slot = Tuple::NOT_FOUND;
+        }
+        return;
+    }
+
+    let opts = FindBytesOptions {
+        match_rate,
+        ignore: IgnoreColor { r: ignore_r, g: ignore_g, b: ignore_b },
+        tolerance: None,
+        region: Some(region),
+    };
+
+    // 单线程把裸 SubImageRef 校验 + 转成 ImagePair（持 &[u8]，可跨线程共享）；
+    // 校验失败的子图记 None → 对应槽 NOT_FOUND。
+    let pairs: Vec<Option<ImagePair>> = (0..sub_count)
+        .map(|i| {
+            let s = *subs.add(i);
+            ImagePair::from_raw(n1, len1, tup1, s.ptr, s.len, Tuple { x: s.width, y: s.height }).ok()
+        })
+        .collect();
+
+    find_many_bytes_core(&pairs, region, &opts, out_slice);
 }
 
 /// 释放 `FindAllBytesInRegion` 返回的内存。

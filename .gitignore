@@ -4,3 +4,6 @@
 **/bin/
 **/obj/
 *.user
+
+# Claude Code 工作区（知识 SOT 在 sqlite）
+.claude/

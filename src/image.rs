@@ -4,6 +4,7 @@
 //! 空指针 / 长度 / 尺寸校验。
 
 use crate::error::FindError;
+use crate::kernel::color::IgnoreColor;
 use crate::kernel::MatchParams;
 use crate::types::{Region, Tuple};
 
@@ -60,18 +61,10 @@ impl<'a> ImagePair<'a> {
         })
     }
 
-    pub(crate) fn build_match_params(
-        &self,
-        match_rate: f64,
-        ignore_r: u8,
-        ignore_g: u8,
-        ignore_b: u8,
-    ) -> MatchParams {
+    pub(crate) fn build_match_params(&self, match_rate: f64, ignore: IgnoreColor) -> MatchParams {
         let total_pixels = (self.tup2.x as usize) * (self.tup2.y as usize);
         MatchParams {
-            ignore_r,
-            ignore_g,
-            ignore_b,
+            ignore,
             first_pixel_r: self.numbers2[0],
             first_pixel_g: self.numbers2[1],
             first_pixel_b: self.numbers2[2],

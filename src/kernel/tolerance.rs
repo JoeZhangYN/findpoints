@@ -8,6 +8,7 @@
 
 use std::arch::x86_64::*;
 
+use super::color::IgnoreColor;
 use crate::cpu::CPU_FEATURES;
 use crate::image::ImagePair;
 
@@ -23,30 +24,28 @@ pub(crate) fn color_match_with_tolerance(
 }
 
 pub(crate) struct ToleranceParams {
-    pub(crate) ignore_r: u8,
-    pub(crate) ignore_g: u8,
-    pub(crate) ignore_b: u8,
+    pub(crate) ignore: IgnoreColor,
     pub(crate) tolerance: i32,
     pub(crate) first_pixel_rgb: (u8, u8, u8),
     pub(crate) min_match_pixels: f64,
 }
 
-/// 按运行时 CPU 能力分派容差匹配实现。
+/// 容差路径 F4：行内 SIMD first-pixel（范围比对）预筛 + 命中位调容差内核，
+/// 返回行 `j` 上 `[i0, i1]` 第一个匹配 x。语义与逐候选「首像素容差剔除 + 详细匹配」一致：
+/// 预筛 mask 与 `tolerance_first_pixel_reject` 逐位等价（pass ⟺ 非 ignore 且锚点在容差内），
+/// 而详细内核首行即做同一剔除——预筛只是把注定 reject 的候选批量短路，零检测率影响。
 ///
 /// # Safety
-/// 调用方必须保证 (i, j) 与子图像尺寸在主图像边界内。
-pub(crate) unsafe fn perform_detailed_match_tolerance(
-    imgs: &ImagePair,
-    i: u32,
-    j: u32,
-    params: &ToleranceParams,
-) -> bool {
+/// 调用方须保证 (i, j) 与子图尺寸在主图边界内，且 `i1 <= par_x - sub_x`。
+pub(crate) unsafe fn scan_row_first_tolerance(
+    imgs: &ImagePair, j: u32, i0: u32, i1: u32, params: &ToleranceParams,
+) -> Option<u32> {
     if CPU_FEATURES.has_avx512 {
-        perform_detailed_match_tolerance_avx512(imgs, i, j, params)
+        scan_row_first_tolerance_avx512(imgs, j, i0, i1, params)
     } else if CPU_FEATURES.has_avx2 {
-        perform_detailed_match_tolerance_avx2(imgs, i, j, params)
+        scan_row_first_tolerance_avx2(imgs, j, i0, i1, params)
     } else {
-        perform_detailed_match_tolerance_standard(imgs, i, j, params)
+        scan_row_first_tolerance_scalar(imgs, j, i0, i1, params)
     }
 }
 
@@ -68,7 +67,7 @@ unsafe fn tolerance_first_pixel_reject(
     let par_g = *imgs.numbers1.get_unchecked(start + 1);
     let par_b = *imgs.numbers1.get_unchecked(start + 2);
 
-    if par_r == params.ignore_r && par_g == params.ignore_g && par_b == params.ignore_b {
+    if params.ignore.matches(par_r, par_g, par_b) {
         return true;
     }
     !color_match_with_tolerance(
@@ -97,13 +96,18 @@ pub(crate) unsafe fn perform_detailed_match_tolerance_standard(
     let sub_y = imgs.tup2.y;
     let numbers1 = imgs.numbers1;
     let numbers2 = imgs.numbers2;
-    let (ignore_r, ignore_g, ignore_b) = (params.ignore_r, params.ignore_g, params.ignore_b);
+    let ignore = params.ignore;
     let tolerance = params.tolerance;
 
     let mut matched_pixels = 0usize;
     let mut total_pixels = 0usize;
 
     for current_j in 0..sub_y {
+        // F3: 早退剪枝（与精确内核对齐）——剩余像素即便全中也达不到阈值则放弃本窗口。
+        let remaining = ((sub_y - current_j) * sub_x) as usize;
+        if ((matched_pixels + remaining) as f64) < params.min_match_pixels {
+            return false;
+        }
         let sub_row_base = current_j * sub_x * 4;
         let par_row_base = (j + current_j) * par_x * 4 + i * 4;
 
@@ -119,7 +123,7 @@ pub(crate) unsafe fn perform_detailed_match_tolerance_standard(
             let par_g = *numbers1.get_unchecked(par_index + 1);
             let par_b = *numbers1.get_unchecked(par_index + 2);
 
-            if par_r == ignore_r && par_g == ignore_g && par_b == ignore_b {
+            if ignore.matches(par_r, par_g, par_b) {
                 continue;
             }
             total_pixels += 1;
@@ -152,22 +156,25 @@ pub(crate) unsafe fn perform_detailed_match_tolerance_avx2(
     let sub_y = imgs.tup2.y;
     let numbers1 = imgs.numbers1;
     let numbers2 = imgs.numbers2;
-    let (ignore_r, ignore_g, ignore_b) = (params.ignore_r, params.ignore_g, params.ignore_b);
+    let ignore = params.ignore;
     let tolerance = params.tolerance;
 
     let tol_vec = _mm256_set1_epi8(tolerance as i8);
     // RGB 字节保留、A 字节清零的掩码（A 通道不参与容差判定）。
     let rgb_mask = _mm256_set1_epi32(0x00FFFFFF);
     // ignore 色按 RGBA 像素排布广播（A 取 0）。
-    let ignore_pat = _mm256_set1_epi32(
-        ignore_r as i32 | ((ignore_g as i32) << 8) | ((ignore_b as i32) << 16),
-    );
+    let ignore_pat = _mm256_set1_epi32(ignore.packed_rgb_i32());
     let zero = _mm256_setzero_si256();
 
     let mut matched_pixels = 0usize;
     let mut total_pixels = 0usize;
 
     for current_j in 0..sub_y {
+        // F3: 早退剪枝（与精确内核对齐）。
+        let remaining = ((sub_y - current_j) * sub_x) as usize;
+        if ((matched_pixels + remaining) as f64) < params.min_match_pixels {
+            return false;
+        }
         let sub_row = (current_j * sub_x * 4) as usize;
         let par_row = ((j + current_j) * par_x * 4 + i * 4) as usize;
 
@@ -214,7 +221,7 @@ pub(crate) unsafe fn perform_detailed_match_tolerance_avx2(
             let par_g = *numbers1.get_unchecked(po + 1);
             let par_b = *numbers1.get_unchecked(po + 2);
 
-            if par_r == ignore_r && par_g == ignore_g && par_b == ignore_b {
+            if ignore.matches(par_r, par_g, par_b) {
                 continue;
             }
             total_pixels += 1;
@@ -247,20 +254,23 @@ pub(crate) unsafe fn perform_detailed_match_tolerance_avx512(
     let sub_y = imgs.tup2.y;
     let numbers1 = imgs.numbers1;
     let numbers2 = imgs.numbers2;
-    let (ignore_r, ignore_g, ignore_b) = (params.ignore_r, params.ignore_g, params.ignore_b);
+    let ignore = params.ignore;
     let tolerance = params.tolerance;
 
     let tol_vec = _mm512_set1_epi8(tolerance as i8);
     let rgb_mask = _mm512_set1_epi32(0x00FFFFFF);
-    let ignore_pat = _mm512_set1_epi32(
-        ignore_r as i32 | ((ignore_g as i32) << 8) | ((ignore_b as i32) << 16),
-    );
+    let ignore_pat = _mm512_set1_epi32(ignore.packed_rgb_i32());
     let zero = _mm512_setzero_si512();
 
     let mut matched_pixels = 0usize;
     let mut total_pixels = 0usize;
 
     for current_j in 0..sub_y {
+        // F3: 早退剪枝（与精确内核对齐）。
+        let remaining = ((sub_y - current_j) * sub_x) as usize;
+        if ((matched_pixels + remaining) as f64) < params.min_match_pixels {
+            return false;
+        }
         let sub_row = (current_j * sub_x * 4) as usize;
         let par_row = ((j + current_j) * par_x * 4 + i * 4) as usize;
 
@@ -303,7 +313,7 @@ pub(crate) unsafe fn perform_detailed_match_tolerance_avx512(
             let par_g = *numbers1.get_unchecked(po + 1);
             let par_b = *numbers1.get_unchecked(po + 2);
 
-            if par_r == ignore_r && par_g == ignore_g && par_b == ignore_b {
+            if ignore.matches(par_r, par_g, par_b) {
                 continue;
             }
             total_pixels += 1;
@@ -314,4 +324,102 @@ pub(crate) unsafe fn perform_detailed_match_tolerance_avx512(
     }
 
     total_pixels > 0 && matched_pixels as f64 >= params.min_match_pixels
+}
+
+// ========== 容差 F4 行内预筛扫描（范围比对锚点） ==========
+
+#[inline(always)]
+fn tol_anchor_pat(params: &ToleranceParams) -> i32 {
+    params.first_pixel_rgb.0 as i32
+        | ((params.first_pixel_rgb.1 as i32) << 8)
+        | ((params.first_pixel_rgb.2 as i32) << 16)
+}
+
+/// # Safety
+/// 见 `perform_detailed_match_tolerance_standard`。
+pub(crate) unsafe fn scan_row_first_tolerance_scalar(
+    imgs: &ImagePair, j: u32, i0: u32, i1: u32, params: &ToleranceParams,
+) -> Option<u32> {
+    (i0..=i1).find(|&i| perform_detailed_match_tolerance_standard(imgs, i, j, params))
+}
+
+/// # Safety
+/// 见 `perform_detailed_match_tolerance_avx2`。
+#[target_feature(enable = "avx2")]
+pub(crate) unsafe fn scan_row_first_tolerance_avx2(
+    imgs: &ImagePair, j: u32, i0: u32, i1: u32, params: &ToleranceParams,
+) -> Option<u32> {
+    let base = imgs.numbers1.as_ptr().add((j * imgs.tup1.x * 4) as usize);
+    let tol_vec = _mm256_set1_epi8(params.tolerance as i8);
+    let rgb_mask = _mm256_set1_epi32(0x00FFFFFF);
+    let anchor = _mm256_set1_epi32(tol_anchor_pat(params));
+    let ignore_pat = _mm256_set1_epi32(params.ignore.packed_rgb_i32());
+    let zero = _mm256_setzero_si256();
+
+    let mut i = i0;
+    while i + 8 <= i1 + 1 {
+        let v = _mm256_loadu_si256(base.add((i as usize) * 4) as *const __m256i);
+        // |par - anchor| ≤ tol（逐 RGB 字节，A 经 rgb_mask 清零不参与）。
+        let abs = _mm256_or_si256(_mm256_subs_epu8(v, anchor), _mm256_subs_epu8(anchor, v));
+        let over = _mm256_and_si256(_mm256_subs_epu8(abs, tol_vec), rgb_mask);
+        let within = _mm256_cmpeq_epi32(over, zero);
+        let ign = _mm256_cmpeq_epi32(_mm256_and_si256(v, rgb_mask), ignore_pat);
+        let within_bits = _mm256_movemask_ps(_mm256_castsi256_ps(within)) as u32;
+        let ign_bits = _mm256_movemask_ps(_mm256_castsi256_ps(ign)) as u32;
+        let mut mask = within_bits & !ign_bits & 0xFF;
+        while mask != 0 {
+            let ci = i + mask.trailing_zeros();
+            if perform_detailed_match_tolerance_avx2(imgs, ci, j, params) {
+                return Some(ci);
+            }
+            mask &= mask - 1;
+        }
+        i += 8;
+    }
+    while i <= i1 {
+        if perform_detailed_match_tolerance_avx2(imgs, i, j, params) {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+/// # Safety
+/// 见 `perform_detailed_match_tolerance_avx512`。
+#[target_feature(enable = "avx512f", enable = "avx512bw")]
+pub(crate) unsafe fn scan_row_first_tolerance_avx512(
+    imgs: &ImagePair, j: u32, i0: u32, i1: u32, params: &ToleranceParams,
+) -> Option<u32> {
+    let base = imgs.numbers1.as_ptr().add((j * imgs.tup1.x * 4) as usize);
+    let tol_vec = _mm512_set1_epi8(params.tolerance as i8);
+    let rgb_mask = _mm512_set1_epi32(0x00FFFFFF);
+    let anchor = _mm512_set1_epi32(tol_anchor_pat(params));
+    let ignore_pat = _mm512_set1_epi32(params.ignore.packed_rgb_i32());
+    let zero = _mm512_setzero_si512();
+
+    let mut i = i0;
+    while i + 16 <= i1 + 1 {
+        let v = _mm512_loadu_si512(base.add((i as usize) * 4) as *const __m512i);
+        let abs = _mm512_or_si512(_mm512_subs_epu8(v, anchor), _mm512_subs_epu8(anchor, v));
+        let over = _mm512_and_si512(_mm512_subs_epu8(abs, tol_vec), rgb_mask);
+        let within = _mm512_cmpeq_epi32_mask(over, zero);
+        let ign = _mm512_cmpeq_epi32_mask(_mm512_and_si512(v, rgb_mask), ignore_pat);
+        let mut mask: u16 = within & !ign;
+        while mask != 0 {
+            let ci = i + mask.trailing_zeros();
+            if perform_detailed_match_tolerance_avx512(imgs, ci, j, params) {
+                return Some(ci);
+            }
+            mask &= mask - 1;
+        }
+        i += 16;
+    }
+    while i <= i1 {
+        if perform_detailed_match_tolerance_avx512(imgs, i, j, params) {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
 }
